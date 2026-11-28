@@ -215,7 +215,9 @@ enum PortalMailMigration {
             try makeDirectory(container); try makeDirectory(staged)
             let automaticBackups = Set(source.tree.files.keys.filter { isAutomaticBackup($0) })
             try copy(root, to: staged, expected: source.tree, excluding: automaticBackups)
-            guard source.tree.files[".MailStore.lock"] == nil else { throw issue("来源含有接收端保留的锁文件，未复用未知写入依据。") }
+            guard source.tree.files[".MailStore.lock"] == nil, source.tree.files[MailStorage.restoreMarkerName] == nil else {
+                throw issue("来源含有接收端保留的事务文件，未复用未知写入依据。")
+            }
             try write(Data(), at: staged.appendingPathComponent(".MailStore.lock"), replacing: false)
             try fault?("mail.copied")
             let evidence = staged.appendingPathComponent("MigrationEvidence", isDirectory: true)
@@ -295,7 +297,9 @@ enum PortalMailMigration {
         let value = try JSONDecoder().decode(Initialization.self, from: marker)
         guard value.schemaVersion == 1, expectedIdentity == nil || expectedIdentity == value.identity,
               (defaults.object(forKey: storageEvidenceKey(root: target)) as? Data) == marker else { throw issue() }
-        try validateMainAndCache(target)
+        // Storage opens an interrupted manual restore in recovery mode, where
+        // the user may finish it after the migration identity is still proven.
+        if try !MailStorage.hasInterruptedRestore(root: target) { try validateMainAndCache(target) }
     }
     private static func validateMainAndCache(_ root: URL) throws {
         let library = try decodeLibrary(read(root.appendingPathComponent("Library.json"), limit: maximumLibraryBytes))

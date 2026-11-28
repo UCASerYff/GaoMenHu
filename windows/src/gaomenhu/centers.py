@@ -21,7 +21,7 @@ from . import APP_ID
 from .actions import MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, filesystem_entry, package_manifest, read_package, validate_manifest, verify_payload
 from .downloads import TERMINAL, file_digest, safe_download_name
 from .errors import AppError
-from .mail import extract_codes, generate_aliases, mail_html_text, make_service_alias, primary_code, sanitize_mail_html
+from .mail import SUBMISSION_PHASES, extract_codes, generate_aliases, mail_html_text, make_service_alias, primary_code, sanitize_mail_html
 from .mail_oauth import CLIENT_SECRET, access_token
 from .transport import fetch_mailbox, load_message, move_mail, prepare_outgoing, send_mail, set_mail_flag
 
@@ -31,6 +31,7 @@ OAUTH_GUIDE = (
     "Microsoft Entra：注册移动和桌面应用，登记 http://localhost 为回调，并申请 Exchange Online 委托权限 IMAP.AccessAsUser.All 与 SMTP.Send。填入客户端 ID 和租户。桌面应用不需要客户端密钥。",
     "服务商和组织可能限制第三方客户端、IMAP 或 SMTP AUTH。网页授权后，搞门户会核对身份并试登 IMAP 与 SMTP。它不会发送测试邮件。",
 )
+SENT_HEADERS = ("date", "from", "to", "cc", "messageID")
 
 
 def download_state(manager):
@@ -373,7 +374,22 @@ def _metadata(attachments):
     return [{key: value for key, value in part.items() if key != "base64"} for part in attachments or []]
 
 
+def _submission_state(store, record, drafts, copies):
+    state = {key: record[key] for key in ("id", "draftID", "phase", "origin", "createdAt") if key in record}
+    state["hasSentCopy"] = store.has_sent_copy(record, drafts.get(record["draftID"]), copies)
+    state["canFinalize"] = _can_finalize_submission(record)
+    return state
+
+
+def _can_finalize_submission(record):
+    sent = record.get("confirmedSent")
+    return record["phase"] == "accepted" and isinstance(sent, dict) and all(
+        key in sent for key in SENT_HEADERS)
+
+
 def mail_state(store):
+    drafts = {draft["id"]: draft for draft in store.library["drafts"]}
+    copies = store.sent_copies()
     return {
         "accounts": copy.deepcopy(store.library["accounts"]),
         "identities": copy.deepcopy(store.library["identities"]),
@@ -386,7 +402,8 @@ def mail_state(store):
             ) if key in message} | {"code": _message_code(message), "hasAttachments": bool(message.get("attachments"))}
             for message in store.messages
         ],
-        "submissions": copy.deepcopy(store.submissions),
+        "submissions": [_submission_state(store, record, drafts, copies)
+                        for record in _strongest_submissions(store.submissions).values()],
         "authorized": sorted(store.authorized),
     }
 
@@ -532,7 +549,41 @@ def _detail(service, store, message_id, allow_network=False):
     }
 
 
+def _finish_sent_copy(store, record):
+    if not _can_finalize_submission(record):
+        raise AppError("发送结果仍需向服务商核对，无法完成本地保存。")
+    draft_id = record["draftID"]
+    draft = next((item for item in store.library["drafts"] if item["id"] == draft_id), None)
+    receipt_id = "__local_sent__|" + record["id"]
+    if not store.has_sent_copy(record, draft, store.sent_copies()):
+        if any(message["id"] == receipt_id for message in store.messages):
+            raise AppError("现有本机发送副本与草稿不匹配。请保留资料并到邮件服务商核对。")
+        draft = store.draft(draft_id)
+        previous = store.messages
+        headers = {key: record["confirmedSent"][key] for key in SENT_HEADERS}
+        store.messages = [*previous, {
+            **draft, **headers,
+            "id": receipt_id, "folder": "__local_sent__", "isRead": True, "loaded": True,
+        }]
+        try:
+            store._write_cache()
+        except OSError:
+            store.messages = previous
+            raise
+    store.remove_sent_draft(draft_id)
+    return store.complete_submission(record["id"])
+
+
+def _finish_submission(store, record):
+    try:
+        return _finish_sent_copy(store, record)
+    except OSError as exc:
+        raise AppError("邮件已提交，发送记录已保留。请重试本地保存，避免重复发送。") from exc
+
+
 def _send(service, store, draft_id):
+    if store.submission(draft_id):
+        raise AppError("这封邮件已有发送记录。请核对状态，避免重复发送。")
     draft = store.draft(draft_id)
     with service.mail_submission(draft["id"]):
         account = store.account(draft.get("accountID"))
@@ -545,18 +596,29 @@ def _send(service, store, draft_id):
         try:
             send_mail(account, credential, draft, outgoing)
         except Exception as exc:
-            record["phase"] = "uncertain"
-            store._write_submissions()
+            try:
+                store.update_submission(record, phase="uncertain")
+            except OSError:
+                # The pending record is already durable and blocks retry.
+                pass
             raise AppError("未能确认邮件发送结果。发送记录已保留，请到邮箱服务商核对。") from exc
-        store.complete_submission(record["id"])
-        store.messages.append({
-            **draft,
-            "id": "__local_sent__|" + record["id"], "folder": "__local_sent__", "isRead": True, "loaded": True,
+        sent = {
             "date": service.clock(), "from": str(outgoing["From"]), "to": str(outgoing["To"]),
             "cc": str(outgoing["Cc"] or ""), "messageID": str(outgoing["Message-ID"]),
-        })
-        store._write_cache()
-        return record
+        }
+        try:
+            record = store.update_submission(record, phase="accepted", confirmedSent=sent)
+        except OSError as exc:
+            raise AppError("无法保存已提交的邮件状态。请到邮箱服务商核对，避免重复发送。") from exc
+        return _finish_submission(store, record)
+
+
+def _retry_local_submission(service, store, draft_id):
+    record = store.submission(draft_id)
+    if not record or not _can_finalize_submission(record):
+        raise AppError("没有可重试本地保存的发送记录。请先向邮件服务商核对状态。")
+    with service.mail_submission(draft_id):
+        return _finish_submission(store, record)
 
 
 def _platform_csv(store, text=None):
@@ -598,9 +660,18 @@ def _mail_backup(store):
         "platforms": {"id", "name", "accountID", "kind", "url", "username", "address", "loginMethod", "roles", "status", "notes"},
         "drafts": {"id", "accountID", "to", "cc", "bcc", "from", "inReplyTo", "subject", "body", "attachments", "updatedAt"},
     }
-    document = {"schemaVersion": 1, "format": "GaoMenHu-Windows-Mail"}
+    document = {"schemaVersion": 2, "format": "GaoMenHu-Windows-Mail"}
     for kind, allowed in public_fields.items():
         document[kind] = [{key: copy.deepcopy(value) for key, value in record.items() if key in allowed} for record in store.library[kind]]
+    submissions = _strongest_submissions(store.submissions)
+    copies = store.sent_copies()
+    document["drafts"] = [draft for draft in document["drafts"] if not (
+        (record := submissions.get(draft["id"])) and record["phase"] == "completed"
+        and store.has_sent_copy(record, draft, copies))]
+    document["submissions"] = [
+        {key: record[key] for key in ("draftID", "phase", "origin") if key in record}
+        for record in submissions.values()
+    ]
     for draft in document["drafts"]:
         draft["attachments"] = [
             {key: value for key, value in item.items() if key in {"id", "filename", "byteCount", "base64", "type"}}
@@ -609,12 +680,47 @@ def _mail_backup(store):
     return document
 
 
+def _strongest_submissions(records):
+    result = {}
+    for record in records:
+        previous = result.get(record["draftID"])
+        if not previous or SUBMISSION_PHASES[record["phase"]] > SUBMISSION_PHASES[previous["phase"]]:
+            result[record["draftID"]] = record
+    return result
+
+
+def _portable_submissions(document, version):
+    if version == 1:
+        return {}
+    records = document.get("submissions")
+    if not isinstance(records, list) or len(records) > 100_000:
+        raise AppError("邮件备份的防重复记录无效。")
+    result = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise AppError("邮件备份的防重复记录无效。")
+        draft_id, phase, origin = record.get("draftID"), record.get("phase"), record.get("origin")
+        if (not isinstance(draft_id, str) or not 0 < len(draft_id) <= 128 or draft_id in result
+                or not isinstance(phase, str) or phase not in SUBMISSION_PHASES
+                or origin not in (None, "legacyBackup", "backupSnapshot")):
+            raise AppError("邮件备份的防重复记录无效。")
+        result[draft_id] = {"draftID": draft_id, "phase": phase}
+        if origin:
+            result[draft_id]["origin"] = origin
+    return result
+
+
 def _restore_backup(store, document):
     kinds = ("identities", "accounts", "platforms", "drafts")
-    if not isinstance(document, dict) or document.get("format") != "GaoMenHu-Windows-Mail" or document.get("schemaVersion") != 1:
+    if not isinstance(document, dict) or document.get("format") != "GaoMenHu-Windows-Mail" or document.get("schemaVersion") not in (1, 2):
         raise AppError("请选择搞门户 Windows 邮件模块导出的备份。")
     if any(not isinstance(document.get(kind), list) or len(document[kind]) > 2000 for kind in kinds):
         raise AppError("邮件备份格式无效或记录过多。")
+    version = document["schemaVersion"]
+    incoming_submissions = _portable_submissions(document, version)
+    local_submissions = _strongest_submissions(store.submissions)
+    copies = store.sent_copies()
+    quarantined = 0
     original = store.library
     candidate = copy.deepcopy(original)
     restore = type(store)(store.root)
@@ -627,7 +733,8 @@ def _restore_backup(store, document):
     for kind in kinds:
         seen = set()
         for raw in document[kind]:
-            if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or raw["id"] in seen:
+            if (not isinstance(raw, dict) or not isinstance(raw.get("id"), str)
+                    or not 0 < len(raw["id"]) <= 128 or raw["id"] in seen):
                 raise AppError("邮件备份包含无效或重复的记录编号。")
             record = copy.deepcopy(raw)
             record_id = record["id"]
@@ -653,13 +760,34 @@ def _restore_backup(store, document):
                 if kind == "platforms":
                     restore.save_record(kind, record)
                 else:
+                    prior = local_submissions.get(record_id)
+                    if prior and prior["phase"] == "completed" and store.has_sent_copy(prior, record, copies):
+                        continue
                     restore.save_draft(record)
+                    if not prior and record_id not in incoming_submissions:
+                        incoming_submissions[record_id] = {
+                            "draftID": record_id, "phase": "uncertain",
+                            "origin": "legacyBackup" if version == 1 else "backupSnapshot",
+                        }
+                        quarantined += 1
+    merged_submissions = {record["id"]: record for record in store.submissions}
+    for draft_id, incoming in incoming_submissions.items():
+        prior = local_submissions.get(draft_id)
+        if prior and SUBMISSION_PHASES[prior["phase"]] >= SUBMISSION_PHASES[incoming["phase"]]:
+            continue
+        record = {**prior, **incoming} if prior else {**incoming, "id": str(uuid.uuid4()), "createdAt": time.time()}
+        merged_submissions[record["id"]] = record
+    records = list(merged_submissions.values())
+    if records != store.submissions:
+        # Keep the stronger barrier if the subsequent library write is interrupted.
+        store.replace_submissions(records)
     store.library = candidate
     try:
         store._write_library()
     except Exception:
         store.library = original
         raise
+    return quarantined
 
 
 def mail_route(service, action, body):
@@ -758,6 +886,8 @@ def mail_route(service, action, body):
                 raise AppError("无法更新邮件，请检查连接。") from exc
         elif action == "send":
             result["submission"] = _send(service, store, body.get("draftID"))
+        elif action == "retry-local-save":
+            result["submission"] = _retry_local_submission(service, store, body.get("draftID"))
         elif action == "record":
             result["record"] = store.save_record(body.get("kind"), body.get("record") or {})
         elif action == "record-delete":
@@ -779,13 +909,11 @@ def mail_route(service, action, body):
         elif action == "backup":
             return {"ok": True, "library": _mail_backup(store)}
         elif action == "restore":
-            _restore_backup(store, body.get("library"))
+            result["quarantinedDrafts"] = _restore_backup(store, body.get("library"))
         elif action == "platforms-csv":
             if body.get("text") is None:
                 return {"ok": True, "csv": _platform_csv(store)}
             result["count"] = _platform_csv(store, body["text"])
-        elif action == "codes":
-            return {"ok": True, **service.codes(body.get("subject") or "", body.get("body") or "", body.get("html"))}
         elif action == "open-link":
             message = store.message(item_id)
             url = body.get("url")

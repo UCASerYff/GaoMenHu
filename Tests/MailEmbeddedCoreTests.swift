@@ -127,7 +127,7 @@ private final class MailMemoryCredentials {
         }
         do {
             let root = location(), defaults = MailMemoryDefaults()
-            let blocked = MailStore(root: root, startTimer: false, blockedBecause: "fixture migration pending", evidenceDefaults: defaults,
+            let blocked = MailStore(root: root, blockedBecause: "fixture migration pending", evidenceDefaults: defaults,
                 readGoogleClientSecret: { throw MailAppError.message("must not read") })
             try check(blocked.problem != nil && blocked.library.accounts.isEmpty && blocked.library.identities.isEmpty, "迁移待复核只读界面不造默认资料")
             try check(!fm.fileExists(atPath: root.path) && defaults.values.isEmpty, "blocked构造不创建目录或初始化证据")
@@ -144,7 +144,7 @@ private final class MailMemoryCredentials {
             let credentials = MailMemoryCredentials(); var secretReads = 0, browserOpens = 0
             let oauth = OAuthManager(credentials: credentials.backend, openBrowser: { _ in browserOpens += 1; return false })
             do {
-                let store = MailStore(root: root, oauth: oauth, startTimer: false, evidenceDefaults: defaults, readGoogleClientSecret: { secretReads += 1; return nil })
+                let store = MailStore(root: root, oauth: oauth, evidenceDefaults: defaults, readGoogleClientSecret: { secretReads += 1; return nil })
                 try check(store.library.accounts[0].id == account.id && store.messages.count == 1 && store.library.drafts.count == 1, "本机账号UUID缓存与草稿原样加载")
                 try check(store.messages[0].attachments[0].data == Data([1,2,3]) && !store.messages[0].isRead, "缓存附件字节及未读状态保留")
                 store.mailboxFilter = account.id
@@ -204,7 +204,7 @@ private final class MailMemoryCredentials {
                 store.prepareForApplicationExit()
             }
             do {
-                let reopened = MailStore(root: root, oauth: oauth, startTimer: false, evidenceDefaults: defaults, readGoogleClientSecret: { nil })
+                let reopened = MailStore(root: root, oauth: oauth, evidenceDefaults: defaults, readGoogleClientSecret: { nil })
                 try check(!reopened.isHostConnectionAuthorized(accountID: account.id), "重新打开原enabled账号仍需本进程明确连接")
                 reopened.prepareForApplicationExit()
             }
@@ -221,7 +221,7 @@ private final class MailMemoryCredentials {
                 account = library.accounts[0]; try storage.save(library)
             }
             let credentials = MailMemoryCredentials(), oauth = OAuthManager(credentials: credentials.backend, openBrowser: { _ in false })
-            let store = MailStore(root: root, oauth: oauth, startTimer: false, evidenceDefaults: defaults, readGoogleClientSecret: { nil })
+            let store = MailStore(root: root, oauth: oauth, evidenceDefaults: defaults, readGoogleClientSecret: { nil })
             try store.authorizeHostConnection(accountID: account.id)
             var preferences = store.library.preferences; preferences.microsoftClientID = "changed-microsoft-client"
             try store.updatePreferences(preferences)
@@ -261,10 +261,36 @@ private final class MailMemoryCredentials {
             let storage = MailStorage(root: root, evidenceDefaults: defaults); _ = storage.load()
             // Explicit native recovery applies a validated import without making
             // automatic pre-restore copies; the original cache remains until its atomic replacement.
-            try storage.restore(MailLibrary()); try storage.saveMessages([])
+            let emptyBackup = try MailBackup.decode(MailStorage.encoder.encode(MailLibrary()))
+            _ = try storage.restore(emptyBackup)
             let names = try fm.contentsOfDirectory(atPath: root.path)
             try check(!names.contains { $0.hasPrefix("MailCache.beforeRestore.") || $0.hasPrefix("BeforeRestore-") }, "恢复不生成自动备份副本")
             try check(try MailStorage.decoder.decode([CachedMessage].self, from: Data(contentsOf: cache)).isEmpty, "仅显式确认恢复可清空当前缓存视图")
+        }
+        for failingRestoreWrite in [MailSubmissionLocalStep.library, .cache] {
+            let root = location(), defaults = MailMemoryDefaults(); _ = try fixture(root, defaults)
+            let backup = try MailBackup.decode(MailStorage.encoder.encode(MailLibrary()))
+            let libraryURL = root.appendingPathComponent("Library.json")
+            let cacheURL = root.appendingPathComponent("MailCache.json")
+            let oldLibrary = try Data(contentsOf: libraryURL), oldCache = try Data(contentsOf: cacheURL)
+            do {
+                let storage = MailStorage(root: root, evidenceDefaults: defaults); _ = storage.load()
+                let contender = MailStorage(root: root, evidenceDefaults: defaults); _ = contender.load()
+                try reject("另一实例没有邮件目录锁时不能强制恢复") { _ = try contender.restore(backup) }
+                try reject("恢复中任一写入失败都拒绝完成") {
+                    _ = try storage.restore(backup, beforeWrite: { step in
+                        if step == failingRestoreWrite { throw MailAppError.message("fixture restore interrupted") }
+                    })
+                }
+                let actualLibrary = try Data(contentsOf: libraryURL), actualCache = try Data(contentsOf: cacheURL)
+                try check(actualCache == oldCache, "主库或缓存替换失败不会先清空原缓存")
+                if failingRestoreWrite == .library { try check(actualLibrary == oldLibrary, "主库替换失败保留原主库") }
+            }
+            let reopened = MailStorage(root: root, evidenceDefaults: defaults); _ = reopened.load()
+            try check(reopened.readFailure != nil, "中断标记跨进程保留并阻止普通邮件写入")
+            try reject("恢复未完成不能发送或写入普通草稿") { _ = try reopened.loadSubmissions() }
+            _ = try reopened.restore(backup)
+            try check(reopened.readFailure == nil && reopened.loadMessages().isEmpty, "显式重试完成后恢复正常读取")
         }
         do {
             let root = location(), defaults = MailMemoryDefaults(); _ = try fixture(root, defaults)
@@ -284,12 +310,15 @@ private final class MailMemoryCredentials {
             let credentials = MailMemoryCredentials(), oauth = OAuthManager(credentials: credentials.backend, openBrowser: { _ in false })
             var transmissions = 0, resolutions = 0
             var original: MailDraft!
+            var acceptedBackup: Data?
+            var staleBackup: Data?
             do {
                 let store = MailStore(root: root, oauth: oauth, evidenceDefaults: defaults, readGoogleClientSecret: { nil },
                     sendMail: { _, _, _ in transmissions += 1; return TransportSendResult(deliveredToServer: true, sentCopyWarning: nil) },
                     resolveSubmissionConnection: { _ in resolutions += 1; return TransportConnection(imapHost: "fixture.invalid", smtpHost: "fixture.invalid", username: "fixture", password: "synthetic-never-persist-this-password") },
                     submissionPersistenceHook: { step in if step == failingStep { throw MailAppError.message("fixture local persistence failed") } })
                 original = store.library.drafts[0]
+                staleBackup = try store.backupData()
                 try store.authorizeHostConnection(accountID: account.id)
                 var acceptedError = false
                 do { try await store.send(original) } catch { acceptedError = error.localizedDescription.contains("已接受发送") }
@@ -304,6 +333,7 @@ private final class MailMemoryCredentials {
                 try check(transmissions == 1 && resolutions == 1 && credentials.reads == 0, "提交后重复入口不取凭据或再次连接")
                 let ledger = try String(contentsOf: root.appendingPathComponent("MailSubmissions.json"), encoding: .utf8)
                 try check(!ledger.contains(original.body) && !ledger.contains(original.from) && !ledger.contains("synthetic-never-persist-this-password"), "发送ledger只含编号摘要阶段时间，不含正文收件地址或凭据")
+                acceptedBackup = try store.backupData()
                 store.prepareForApplicationExit()
             }
             do {
@@ -315,11 +345,65 @@ private final class MailMemoryCredentials {
                 try reopened.retrySubmissionLocalSave(draftID: original.id)
                 try check(!reopened.library.drafts.contains { $0.id == original.id } && reopened.messages.filter { $0.id == account.id.uuidString + "|local|" + original.id.uuidString }.count == 1, "只重试本地保存完成缓存与草稿清理且副本不重复")
                 try check(try reopened.submissionState(for: original.id)?.phase == .completed, "本地两写成功后完成发送事务")
+                guard let staleBackup else { throw MailAppError.message("发送前备份夹具缺失") }
+                try reopened.restore(MailBackup.decode(staleBackup))
+                try check(try reopened.submissionState(for: original.id)?.phase == .completed, "较早备份不能回滚当前已完成发送事务")
                 try reopened.retrySubmissionLocalSave(draftID: original.id)
                 try await rejectAsync("完成事务仍不能重放旧ID") { try await reopened.send(original) }
                 try check(transmissions == 1 && resolutions == 1 && credentials.reads == 0, "重启恢复与幂等本地重试不取Keychain或调用网络")
                 reopened.prepareForApplicationExit()
             }
+            guard let acceptedBackup, let staleBackup else { throw MailAppError.message("备份夹具缺失") }
+            let accepted = try MailBackup.decode(acceptedBackup)
+            try check(!accepted.isLegacy && accepted.submissions.records.first?.phase == .accepted, "手动备份包含已接受状态以带到新目录")
+            let fresh = location(), freshDefaults = MailMemoryDefaults()
+            do {
+                let restored = MailStore(root: fresh, oauth: oauth, evidenceDefaults: freshDefaults, readGoogleClientSecret: { nil },
+                    sendMail: { _, _, _ in transmissions += 1; throw MailAppError.message("must not send") },
+                    resolveSubmissionConnection: { _ in resolutions += 1; throw MailAppError.message("must not resolve") })
+                try restored.restore(accepted)
+                try check(restored.library.accounts.allSatisfy { !$0.enabled } && restored.messages.isEmpty, "恢复邮箱需重新授权，备份不携带邮件缓存")
+                try check(try restored.submissionState(for: original.id)?.phase == .accepted, "独立资料目录恢复已接受记录")
+                var copiedID = original!; copiedID.body += "changed"
+                try await rejectAsync("备份携带的相同ID无法改变正文再投递") { try await restored.send(copiedID) }
+                try restored.retrySubmissionLocalSave(draftID: original.id)
+                try check(restored.messages.count == 1 && restored.library.drafts.isEmpty, "恢复后可从被验证的原草稿只补写本地记录")
+                try check(transmissions == 1 && resolutions == 1 && credentials.reads == 0, "跨目录恢复与补写不连接服务商或读取凭据")
+            }
+            let uncertainRoot = location(), uncertainDefaults = MailMemoryDefaults()
+            do {
+                let restored = MailStore(root: uncertainRoot, oauth: oauth, evidenceDefaults: uncertainDefaults)
+                try restored.restore(MailBackup.decode(staleBackup))
+                try check(try restored.submissionState(for: original.id)?.phase == .unverified, "发送前新版备份在空目录不能证明此草稿未发送")
+                try check(restored.library.drafts.contains { $0.id == original.id }, "保留未核验备份草稿供人工查看")
+                try reject("不从未核验草稿生成已发送副本") { try restored.retrySubmissionLocalSave(draftID: original.id) }
+                try await rejectAsync("不从未核验草稿重发") { try await restored.send(original) }
+            }
+            do {
+                let restored = MailStore(root: uncertainRoot, oauth: oauth, evidenceDefaults: uncertainDefaults)
+                try check(try restored.submissionState(for: original.id)?.phase == .unverified, "重新打开仍禁止直接发送未核验备份草稿")
+                let lockedBackup = try MailBackup.decode(restored.backupData())
+                try check(lockedBackup.submissions.unverifiedDrafts.contains(original.id), "二次备份保留历史未核验标识")
+            }
+            do {
+                let legacy = try MailBackup.decode(MailStorage.encoder.encode(accepted.library))
+                try check(legacy.isLegacy, "保留旧手动备份读取兼容")
+                let restored = MailStore(root: location(), oauth: oauth, evidenceDefaults: MailMemoryDefaults())
+                try restored.restore(legacy)
+                try check(try restored.submissionState(for: original.id)?.phase == .unverified, "旧备份无发送依据，跨目录导入后保留只读")
+                try check(restored.messages.isEmpty && credentials.reads == 0, "旧备份恢复不会读取凭据或伪造本地已发送副本")
+            }
+            var envelope = try JSONSerialization.jsonObject(with: acceptedBackup) as! [String: Any]
+            guard let encodedPayload = envelope["payload"] as? String, let payload = Data(base64Encoded: encodedPayload),
+                  let contents = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+                throw MailAppError.message("备份负载夹具缺失")
+            }
+            try check(Set(contents.keys) == ["library", "submissions"] &&
+                      !String(decoding: payload, as: UTF8.self).contains("synthetic-never-persist-this-password"),
+                      "备份负载只含资料及防重复发送记录，不含邮件缓存或连接密码")
+            envelope["sha256"] = String(repeating: "0", count: 64)
+            let corrupt = try JSONSerialization.data(withJSONObject: envelope)
+            try reject("摘要受损的新备份不会回退为旧格式") { _ = try MailBackup.decode(corrupt) }
         }
         do {
             let root = location(), defaults = MailMemoryDefaults(), account = try fixture(root, defaults)
@@ -334,6 +418,17 @@ private final class MailMemoryCredentials {
             try await rejectAsync("正常完成后同ID也不得再次发送") { try await store.send(original) }
             try check(transmissions == 1 && store.library.drafts.isEmpty, "正常发送只有一次SMTP且不残留普通草稿")
             store.prepareForApplicationExit()
+        }
+        do {
+            let root = location(), defaults = MailMemoryDefaults(); _ = try fixture(root, defaults)
+            let store = MailStore(root: root, evidenceDefaults: defaults)
+            let original = store.library.drafts[0]
+            let backup = try MailBackup.decode(store.backupData())
+            try store.restore(backup)
+            try check(try store.submissionState(for: original.id) == nil, "同目录可验证原草稿恢复后仍可编辑")
+            var edited = original; edited.subject += "changed"
+            try store.saveDraft(edited)
+            try check(store.library.drafts.first?.subject == edited.subject, "本机已知正常的原草稿没有被锁死")
         }
         do {
             let root = location(), defaults = MailMemoryDefaults(), account = try fixture(root, defaults)
@@ -354,6 +449,7 @@ private final class MailMemoryCredentials {
             let root = location(), defaults = MailMemoryDefaults(), account = try fixture(root, defaults)
             var transmissions = 0, resolutions = 0
             var original: MailDraft!
+            var pendingBackup: Data?
             do {
                 let store = MailStore(root: root, evidenceDefaults: defaults, readGoogleClientSecret: { nil },
                     sendMail: { _, _, _ in transmissions += 1; throw TransportError.connection("synthetic uncertain disconnect") },
@@ -362,6 +458,7 @@ private final class MailMemoryCredentials {
                 try await rejectAsync("传输中断保留待确认意图") { try await store.send(original) }
                 try check(try store.submissionState(for: original.id)?.phase == .pending, "传输异常不假称未发送或已接受")
                 try reject("pending不能误作accepted本地补写") { try store.retrySubmissionLocalSave(draftID: original.id) }
+                pendingBackup = try store.backupData()
                 store.prepareForApplicationExit()
             }
             do {
@@ -374,6 +471,16 @@ private final class MailMemoryCredentials {
                 try check(transmissions == 1 && resolutions == 1, "unknown不自动重发或因关闭草稿再次连接")
                 reopened.prepareForApplicationExit()
             }
+            if let pendingBackup {
+                let restored = MailStore(root: location(), evidenceDefaults: MailMemoryDefaults(),
+                    sendMail: { _, _, _ in transmissions += 1; throw MailAppError.message("must not send") },
+                    resolveSubmissionConnection: { _ in resolutions += 1; throw MailAppError.message("must not resolve") })
+                try restored.restore(MailBackup.decode(pendingBackup))
+                try check(try restored.submissionState(for: original.id)?.phase == .pending, "新目录恢复保留提交结果待核对阶段")
+                try reject("跨目录恢复后待确认不能伪造已发送副本") { try restored.retrySubmissionLocalSave(draftID: original.id) }
+                try await rejectAsync("跨目录恢复后同标识不能再次发送") { try await restored.send(original) }
+                try check(transmissions == 1 && resolutions == 1 && restored.messages.isEmpty, "待确认备份恢复没有读凭据或发送")
+            } else { throw MailAppError.message("待确认备份夹具缺失") }
             try fm.removeItem(at: root.appendingPathComponent("MailSubmissions.json"))
             let damaged = MailStore(root: root, evidenceDefaults: defaults, readGoogleClientSecret: { nil },
                 sendMail: { _, _, _ in transmissions += 1; throw MailAppError.message("must not send") },

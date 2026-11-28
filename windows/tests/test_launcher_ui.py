@@ -204,6 +204,31 @@ def launcher_page(tmp_path, monkeypatch):
                 server_thread.join(timeout=3)
 
 
+def test_legacy_floating_popup_only_searches_and_launches_sites(launcher_page):
+    page, service, launched, url = launcher_page
+    service.set_appearance("dark")
+    page.call("Emulation.setDeviceMetricsOverride", width=370, height=560, deviceScaleFactor=1.5, mobile=False)
+    page.call("Page.navigate", url=f"{url}/float")
+    page.until("document.querySelectorAll('#sites .site').length > 0")
+    assert page.js("document.body.dataset.appearance") == "dark"
+    assert page.js("document.documentElement.scrollWidth === document.documentElement.clientWidth")
+
+    page.fill("#site-search", "安静示例 13")
+    page.until("""document.querySelectorAll('#sites .site').length === 1 &&
+                  document.querySelector('#sites .site span:last-child').textContent === '安静示例 13'""")
+    page.js("window.previousPopupResult = document.querySelector('#sites .site'); true")
+    page.click("#sites .site")
+    page.until("document.querySelector('#sites .site') && !window.previousPopupResult.isConnected")
+    assert launched == [("edge", "https://example.test/13")]
+
+    page.fill("#site-search", "no-site-should-match-this")
+    page.until("document.querySelector('#status').textContent.includes('没有符合条件的网站')")
+    assert page.js("document.querySelector('#sites').childElementCount") == 0
+    page.call("Page.navigate", url=f"{url}/mail#floating")
+    page.until("document.querySelector('.floating')?.textContent.includes('本机缓存')")
+    assert not page.errors
+
+
 def test_launcher_normal_entry_workflows(launcher_page, tmp_path):
     page, service, launched, url = launcher_page
     page.until("document.querySelectorAll('#grid .tile').length > 0")

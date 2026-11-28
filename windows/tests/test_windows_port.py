@@ -287,7 +287,7 @@ def test_mail_codes_aliases_and_cache_gate(tmp_path):
     assert messages[0]["subject"] == "hi"
     draft = store.save_draft({"accountID": account["id"], "subject": "草稿", "body": "先存下来"})
     record = store.stage_submission(draft["id"])
-    assert record["phase"] == "accepted"
+    assert record["phase"] == "pending"
     store.complete_submission(record["id"])
     with pytest.raises(AppError):
         store.stage_submission(draft["id"])
@@ -390,6 +390,12 @@ def test_http_api_creates_and_reads_library(tmp_path):
         assert "CI smoke site" in raw
         listed = post("/api/state", {})
         assert any(site["name"] == "CI smoke site" for site in listed["library"]["sites"])
+        for removed_route in ("/api/mail/oauth-url", "/api/mail/codes"):
+            with pytest.raises(urllib.error.HTTPError) as missing:
+                post(removed_route, {"provider": "google", "clientID": "test", "body": "Test code 123456"})
+            with missing.value as rejected:
+                assert rejected.code == 400
+                assert json.load(rejected)["error"] == "邮件操作不存在。"
         denied = urllib.request.Request(
             f"http://127.0.0.1:{server.port}/api/state",
             data=b"{}",

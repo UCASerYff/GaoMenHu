@@ -181,9 +181,32 @@ try {
             $oldDraft = (Call-Portal '/api/mail/draft' @{ draft = @{
                 accountID = 'upgrade-mail'; to = 'recipient@example.test'; subject = '升级验证草稿'; body = '仅使用合成资料'
             } }).draft
+            $oldSentDraft = (Call-Portal '/api/mail/draft' @{ draft = @{
+                accountID = 'upgrade-mail'; to = 'recipient@example.test'; subject = '已发送旧草稿'; body = '合成已发送正文'
+                attachments = @(@{ id = 'upgrade-attachment'; filename = 'fixture.txt'; base64 = 'Zml4dHVyZQ=='; byteCount = 7; type = 'text/plain' })
+            } }).draft
         }
         Stop-Portal $launcher
         $launcher = $null
+        if ($PreviousSetup) {
+            # Build 9 left the complete draft in the library after persisting a local sent copy.
+            # Seed that disk shape directly in the isolated root without a mail account connection.
+            $oldSubmission = [guid]::NewGuid().ToString()
+            $oldSentID = "__local_sent__|$oldSubmission"
+            $sentCopy = $oldSentDraft | ConvertTo-Json -Depth 16 | ConvertFrom-Json -AsHashtable
+            $sentCopy.id = $oldSentID
+            $sentCopy.folder = '__local_sent__'
+            $sentCopy.date = 100
+            $sentCopy.isRead = $true
+            $sentCopy.loaded = $true
+            $mailRoot = Join-Path $dataDir 'MailCenter'
+            $oldLedger = @(@{ id = $oldSubmission; draftID = $oldSentDraft.id; phase = 'completed'; createdAt = 100 })
+            $oldCache = @($sentCopy)
+            foreach ($entry in @(@{ Name = 'MailSubmissions.json'; Data = $oldLedger }, @{ Name = 'MailCache.json'; Data = $oldCache })) {
+                $json = ConvertTo-Json -InputObject $entry.Data -Depth 16 -Compress
+                [IO.File]::WriteAllText((Join-Path $mailRoot $entry.Name), $json, [Text.UTF8Encoding]::new($false))
+            }
+        }
         $libraryPath = Join-Path $dataDir 'library.json'
         $legacyHash = (Get-FileHash -LiteralPath $libraryPath).Hash
         Remove-Item -LiteralPath "$dataDir.native.json" -ErrorAction SilentlyContinue
@@ -232,6 +255,13 @@ try {
         if (-not $keptDownload -or -not $keptDestination -or $keptDownload.state -notin @('queued', 'paused')) { throw 'The upgraded queue lost its saved job or destination' }
         if (-not ($mail.accounts | Where-Object id -eq 'upgrade-mail') -or $mail.preferences.appearance -ne 'dark' -or -not $mail.preferences.showPreviews -or $keptDraft.body -ne $oldDraft.body) { throw 'The upgraded mail library lost its account, preferences or draft' }
         Write-Output 'Upgrade preserved the previous download job and destination, mail account, theme, preview setting and draft.'
+        $mailBackup = (Call-Portal '/api/mail/backup').library
+        $keptReceipt = (Call-Portal '/api/mail/message' @{ id = $oldSentID }).message
+        $keptAttachment = (Call-Portal '/api/mail/attachment' @{ id = $oldSentID; attachmentID = $oldSentDraft.attachments[0].id }).attachment
+        if (-not ($mail.submissions | Where-Object { $_.draftID -eq $oldSentDraft.id -and $_.phase -eq 'completed' }) -or
+            ($mailBackup.drafts | Where-Object id -eq $oldSentDraft.id) -or $keptReceipt.body -ne $oldSentDraft.body -or
+            $keptAttachment.base64 -ne 'Zml4dHVyZQ==') { throw 'Upgrade lost the old sent receipt or retained the completed draft in exports' }
+        Write-Output 'Upgrade retained the earlier sent receipt and attachment, and excluded the completed duplicate draft from backup.'
     }
     if ($Register) { Test-InstalledAction }
     $info = Get-Content -LiteralPath "$dataDir.native.json" -Raw | ConvertFrom-Json
@@ -259,7 +289,8 @@ try {
     if (-not (Test-Path -LiteralPath $report)) { throw "WebView2 smoke exited before recording results: $($starter.ExitCode)" }
     $nativeText = Get-Content -LiteralPath $report -Raw -Encoding UTF8
     try { $nativeResult = $nativeText | ConvertFrom-Json } catch { throw "WebView2 reported: $nativeText" }
-    if ($starter.ExitCode -ne 0 -or -not ($nativeResult.launcher -and $nativeResult.bridge -and $nativeResult.token -and $nativeResult.browserDiagnostics) -or $nativeResult.windows.Count -ne 4) { throw "WebView2 smoke exited with $($starter.ExitCode): $nativeText" }
+    if ($starter.ExitCode -ne 0 -or -not ($nativeResult.launcher -and $nativeResult.bridge -and $nativeResult.token -and $nativeResult.browserDiagnostics) -or
+        $nativeResult.windows.Count -ne 4 -or $nativeResult.renderer -ne 'edgechromium') { throw "WebView2 smoke exited with $($starter.ExitCode): $nativeText" }
     if ($nativeResult.mailFloating.rail.Count -ne 2 -or $nativeResult.mailFloating.card.Count -ne 2 -or $nativeResult.mailFloating.card[0] -le $nativeResult.mailFloating.rail[0]) { throw "Native mail floating smoke failed: $nativeText" }
     Write-Output ("Native mail rail and card at {0} DPI: {1} → {2}" -f $nativeResult.mailFloating.dpi, ($nativeResult.mailFloating.rail -join 'x'), ($nativeResult.mailFloating.card -join 'x'))
     if ($PeerPython) {

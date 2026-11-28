@@ -6,7 +6,7 @@
 
 ## 安装和资料
 
-运行 `GaoMenHu-Windows-1.20-build9-x64-Setup.exe`。安装只针对当前用户，程序默认位于 `%LOCALAPPDATA%\Programs\GaoMenHu`，可沿用现有安装目录原地升级。若系统缺少 WebView2 Runtime，安装程序会运行随包提供的微软引导程序，下载运行时。可用 PowerShell 核对安装包的 SHA-256。
+当前公开发布的安装包为 `GaoMenHu-Windows-1.20-build9-x64-Setup.exe`。此源码构建的 1.20 候选包为构建 10。安装只针对当前用户，程序默认位于 `%LOCALAPPDATA%\Programs\GaoMenHu`，可沿用现有安装目录原地升级。桌面窗口需要 Microsoft Edge WebView2 Evergreen Runtime（x64）。若系统缺少运行时，安装程序会运行随包提供的微软引导程序。如果启动时提示运行时不可用，请在系统中安装或修复 WebView2 后重开搞门户。可用 PowerShell 核对下载的公开安装包的 SHA-256。
 
 ```powershell
 Get-FileHash .\GaoMenHu-Windows-1.20-build9-x64-Setup.exe -Algorithm SHA256
@@ -28,10 +28,15 @@ Get-Content .\GaoMenHu-Windows-1.20-build9-x64-Setup.exe.sha256
 ## 下载和邮件
 
 - 下载中心支持 HTTP/HTTPS 直链复核、路径确认、暂停、继续、取消、重试、强 ETag 续传、SHA-256 校验和同名保护。Windows 通过目录和卷身份校验授权。已有下载队列会保留。旧版保存目录或从 Mac 迁入的目录可在下载中心重新确认。托盘提示与菜单显示进行中任务数，已知总大小时显示按字节计算的传输比例。
-- 邮件中心可查看缓存、管理账号、收发、同步文件夹、编辑草稿、处理附件、提取验证码和管理别名。账号启用、网络连接、网页 OAuth 授权和发信均由用户触发。Google/Microsoft 授权使用系统浏览器。服务商配置可在邮件设置或安装目录的“邮件授权配置.txt”中查看。密码与 OAuth 令牌由 Windows DPAPI 保护。
+- 邮件中心可查看缓存、管理账号、收发、同步文件夹、编辑草稿、处理附件、提取验证码和管理别名。账号启用、网络连接、网页 OAuth 授权和发信均由用户触发。密码、OAuth 令牌和 Google 客户端密钥由当前 Windows 用户的 DPAPI 保护。
 - 打开邮件中心会显示本机缓存收件箱。全部、未读、星标和有附件可与账号、文件夹和关键词组合筛选。正文与附件名仅搜索已缓存的内容。写信时自动保存本地草稿，并显示保存状态。
+- 邮件资料备份保存发送防重状态，凭据和日常邮件缓存留在本机。应用会保护恢复后发送状态无法验证的草稿，避免误重发。遇到此类草稿请先在服务商侧核对。备份在原平台恢复。
 - 邮件工具栏或系统托盘可显示邮件悬浮窗。平时保留窄条，鼠标悬停后展开，移开、点击窗外或按 `Esc` 收起。可以拖动到左右侧贴边或自由停放。默认显示本机缓存未读数，可在邮件设置中开启近期邮件预览。滚动预览时，收件箱、同步和写信仍固定在窗口下方。
 - Windows 使用通知区域和系统窗口样式。字体、窗口边框和悬浮窗材质与 Mac 有可见差异。账号解锁使用 Windows 当前用户的 DPAPI 和应用内确认。网站图标支持常见位图及 ICO。
+
+### Google 和 Microsoft 网页授权
+
+在「邮件 → 邮件设置 → 模块设置 → 网页登录配置」填写本人或机构批准的 Google / Microsoft 客户端配置并保存。搞门户没有预置客户端 ID。配置完成后，从「添加邮箱」选择服务商并点击「网页登录添加」，在系统浏览器选定账号并同意访问，再回邮件中心看收发登录检查结果。检查不会发送测试邮件。QQ、网易和 mail.com 等按手动添加页填写服务商提供的授权码或应用密码。完整步骤见安装目录的「邮件授权配置.txt」或[项目邮件授权配置](../README.md#邮件授权配置)。
 
 ## GaoAction 交接
 
@@ -48,9 +53,9 @@ $env:GAOMENHU_UI_TEST = '1'
 python -m pytest -q
 node --test ..\Tests\Extension.cjs
 .\build.ps1 -SkipDependencies -InnoSetup 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-.\tests\install-smoke.ps1 -Setup .\dist\GaoMenHu-Windows-1.20-build9-x64-Setup.exe
+.\tests\install-smoke.ps1 -Setup .\dist\GaoMenHu-Windows-1.20-build10-x64-Setup.exe
 ```
 
 本地安装冒烟以隔离目录运行。可用 `-PreviousSetup` 验证覆盖升级及原有站点、下载和邮件数据，也可用 `-LegacyExe` 传入 Windows 初版，验证原有站点和加密凭据。默认使用独立安装标识验证卸载及资料保留。如果本机的搞门户注册项为空，可加 `-Register` 验证正式注册。安装 Playwright Core 后加 `-PlaywrightPackage` 指向该软件包目录，可在干净的 Chrome、Edge 资料中测试随包原生助手。默认测试用临时主机名连接同一个随包程序，避免改动已有的正式助手注册。托盘和中文输入可用 `tests/native_desktop_smoke.py` 进行隔离验证。`python tests/native_visual_smoke.py after <截图目录>` 可在独立桌面采集两个悬浮窗的浅、深色 150% 截图。
 
-单独运行开发窗口时，可给 `python launch.py` 传入 `--data-dir` 指向隔离资料。给独立浏览器进程设置 `GAOMENHU_DATA_DIR` 为同一绝对路径，可让其原生助手连接该资料。`--serve --no-browser` 只启动本地回环服务，适合测试。发行包版本是 1.20，Windows 内部构建号为 9。
+单独运行开发窗口时，可给 `python launch.py` 传入 `--data-dir` 指向隔离资料。给独立浏览器进程设置 `GAOMENHU_DATA_DIR` 为同一绝对路径，可让其原生助手连接该资料。`--serve --no-browser` 只启动本地回环服务，适合测试。

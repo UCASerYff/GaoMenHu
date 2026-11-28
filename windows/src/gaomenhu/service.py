@@ -25,7 +25,7 @@ from .downloads import DownloadManager
 from .errors import AppError, RecoveryError
 from .floating_geometry import valid_anchor
 from .icons import WebsiteIcons
-from .mail import MailStore, extract_codes, generate_aliases, make_service_alias, primary_code
+from .mail import MailStore, generate_aliases, make_service_alias
 from .mail_oauth import MailOAuth
 from .models import bookmark_url_key, new_id, normalized_host, validate_library, visible_site_ids
 from .operations import (
@@ -742,9 +742,6 @@ class PortalService:
 
     def _org(self, library):
         return json.loads(json.dumps(organization_state(library)))
-
-    def codes(self, subject, body, html=None):
-        return {"codes": extract_codes(subject, body, html), "primary": primary_code(subject, body, html)}
 
     def sync_mail(self, account_id):
         return mail_route(self, "sync", {"id": account_id})["messages"]

@@ -26,12 +26,24 @@ final class MailStorage {
     private var cacheDigest: String?
     private var submissionDigest: String?
     private var submissionsAnchored = false
+    private var restoring = false
+    static let restoreMarkerName = ".MailRestore.pending"
+    private static let restoreMarkerContents = Data("GaoMenHu.MailRestore.v1\n".utf8)
+    private var restoreMarker: URL { root.appendingPathComponent(Self.restoreMarkerName) }
     private struct SubmissionEvidence: Codable { var schemaVersion = 1; var current: String?; var pending: String? }
     static var encoder: JSONEncoder { let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted,.sortedKeys]; e.dateEncodingStrategy = .iso8601; return e }
     static var decoder: JSONDecoder { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }
     static func markerURL(root: URL) -> URL { root.deletingLastPathComponent().appendingPathComponent("." + root.lastPathComponent + ".initialized-v1.json") }
     static func evidenceKey(root: URL) -> String { "GaoMenHu.MailStorageEvidence." + digest(Data(root.path.utf8)) }
     static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    static func hasInterruptedRestore(root: URL) throws -> Bool {
+        let marker = root.appendingPathComponent(restoreMarkerName)
+        guard try mailPathExists(marker) else { return false }
+        guard try mailRead(marker, maximum: 4096) == restoreMarkerContents else {
+            throw MailAppError.message("邮件恢复事务标记无效，已保留原资料。")
+        }
+        return true
+    }
     static func emptyLibrary() -> MailLibrary { var value = MailLibrary(); value.identities = []; return value }
     init(root: URL? = nil, blockedBecause: String? = nil, evidenceDefaults: MailStorageDefaults? = UserDefaults.standard) {
         self.root = root ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/MenDao/MailCenter", isDirectory: true)
@@ -49,6 +61,7 @@ final class MailStorage {
     private func openStorage() throws {
         guard !blocked, readFailure == nil else { throw MailAppError.message(readFailure ?? "邮件资料等待迁移复核。") }
         if rootFD >= 0 { return }
+        if try mailPathExists(restoreMarker) { throw fail("邮件备份恢复未完成。请重新选择已核验的备份完成恢复，现有资料和发送记录保留。") }
         let marker = Self.markerURL(root: root), key = Self.evidenceKey(root: root)
         let rootExists = try mailPathExists(root), markerExists = try mailPathExists(marker)
         let external = defaults?.object(forKey: key)
@@ -87,8 +100,17 @@ final class MailStorage {
     private func acquireLock(create: Bool) throws {
         let info = try mailStat(rootFD)
         guard info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { throw fail("邮件私有目录所有者或权限不安全。") }
-        lockFD = openat(rootFD, ".MailStore.lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC | (create ? O_CREAT : 0), 0o600)
-        guard lockFD >= 0, mailRegular(try mailStat(lockFD)), flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw fail("另一实例正在使用邮件资料，或原锁文件无效。") }
+        let descriptor = openat(rootFD, ".MailStore.lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC | (create ? O_CREAT : 0), 0o600)
+        guard descriptor >= 0 else { throw fail("无法打开邮件资料锁。") }
+        do {
+            guard mailRegular(try mailStat(descriptor)), flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                throw fail("另一实例正在使用邮件资料，或原锁文件无效。")
+            }
+            lockFD = descriptor
+        } catch {
+            close(descriptor)
+            throw error
+        }
     }
     func load() -> MailLibrary {
         do {
@@ -109,6 +131,9 @@ final class MailStorage {
         guard !blocked, readFailure == nil, rootFD >= 0, lockFD >= 0,
               let initialization, let libraryDigest, let cacheDigest else { throw MailAppError.message(readFailure ?? "邮件资料尚未通过完整读取。") }
         do {
+            if !restoring, try mailPathExists(restoreMarker) {
+                throw MailAppError.message("邮件备份恢复未完成。")
+            }
             let current = try mailOpenDirectory(root); defer { close(current) }
             let first = try mailStat(rootFD), second = try mailStat(current), lock = try mailStat(lockFD)
             var atPath = stat()
@@ -194,20 +219,28 @@ final class MailStorage {
     }
     func saveSubmissions(_ ledger: MailSubmissionLedger) throws {
         let old = try loadSubmissions()
-        let order: [MailSubmissionPhase: Int] = [.pending: 0, .accepted: 1, .completed: 2]
+        try saveSubmissions(ledger, replacing: old, isRestore: false)
+    }
+
+    private func saveSubmissions(_ ledger: MailSubmissionLedger, replacing old: MailSubmissionLedger, isRestore: Bool) throws {
+        let bytes = try Self.encoder.encode(ledger)
+        let validated = try MailSubmissionLedger.decode(bytes)
+        let nextByID = Dictionary(uniqueKeysWithValues: validated.records.map { ($0.draftID, $0) })
         let oldIDs = Set(old.records.map(\.draftID))
-        for record in ledger.records where !oldIDs.contains(record.draftID) {
-            guard record.phase == .pending else { throw MailAppError.message("新增发送事务必须先记录待确认意图。") }
+        if !isRestore {
+            for record in validated.records where !oldIDs.contains(record.draftID) {
+                guard record.phase == .pending else { throw MailAppError.message("新增发送事务必须先记录待确认意图。") }
+            }
         }
         for previous in old.records {
-            guard let next = ledger.records.first(where: { $0.draftID == previous.draftID }),
-                  next.accountID == previous.accountID, next.draftDigest == previous.draftDigest,
-                  next.receiptDigest == previous.receiptDigest,
-                  (order[next.phase] ?? -1) >= (order[previous.phase] ?? 0) else {
+            guard let next = nextByID[previous.draftID], previous.sharesAttempt(with: next),
+                  previous.agreesAboutAcceptance(with: next), next.phase.order >= previous.phase.order else {
                 throw MailAppError.message("不能删除、改写或倒退原发送事务。")
             }
         }
-        let bytes = try Self.encoder.encode(ledger); _ = try MailSubmissionLedger.decode(bytes)
+        guard old.unverifiedDrafts.isSubset(of: validated.unverifiedDrafts) else {
+            throw MailAppError.message("不能清除待核对草稿的防重复发送记录。")
+        }
         let next = Self.digest(bytes)
         if let defaults {
             let evidence = try Self.encoder.encode(SubmissionEvidence(current: submissionDigest, pending: next))
@@ -229,13 +262,13 @@ final class MailStorage {
             }
         }
     }
-    func restore(_ library: MailLibrary) throws {
-        // Called only after native confirmation. Original bytes remain in place
-        // until the validated replacement commits atomically; no copy is created.
+    func restore(_ backup: MailBackup, volatileAcceptance: [MailSubmissionRecord] = [],
+                 beforeWrite: (MailSubmissionLocalStep) throws -> Void = { _ in }) throws -> (MailLibrary, [CachedMessage]) {
+        // Publish resend barriers before publishing imported drafts. A partial
+        // restore may keep extra barriers, but cannot expose an unguarded draft.
         guard !blocked else { throw MailAppError.message(readFailure ?? "邮件资料等待迁移复核。") }
-        try MailValidation.validate(library)
-        let restoringProtectedData = readFailure != nil
-        if restoringProtectedData {
+        let previousFailure = readFailure
+        if previousFailure != nil {
             let markerBytes = try mailRead(Self.markerURL(root: root), maximum: 4096)
             let declared = try Self.decoder.decode(Initialization.self, from: markerBytes)
             guard declared.schemaVersion == 1, defaults == nil || (defaults?.object(forKey: Self.evidenceKey(root: root)) as? Data) == markerBytes else {
@@ -250,8 +283,102 @@ final class MailStorage {
         // Rebind against the exact current bytes before the atomic replacement.
         libraryDigest = Self.digest(originalLibrary); cacheDigest = Self.digest(originalCache)
         readFailure = nil
-        do { try verifyAvailability(); try replace(Self.encoder.encode(library), name: "Library.json") }
-        catch { readFailure = "显式恢复未完成，已保留恢复前资料及缓存，停止继续写入。"; throw error }
+        restoring = true
+        defer { restoring = false }
+        var beganCommit = false
+        do {
+            let old = try loadSubmissions()
+            let existing = try? Self.decoder.decode(MailLibrary.self, from: originalLibrary)
+            let localDrafts = (existing?.drafts ?? []).reduce(into: [UUID: MailDraft]()) { $0[$1.id] = $1 }
+            let validCurrentLibrary = existing.map { (try? MailValidation.validate($0)) != nil } ?? false
+            var records = Dictionary(uniqueKeysWithValues: old.records.map { ($0.draftID, $0) })
+            var ledger = old
+            ledger.quarantine(backup.submissions.unverifiedDrafts)
+            let accepted = try MailSubmissionLedger.decode(Self.encoder.encode(MailSubmissionLedger(records: volatileAcceptance)))
+            for imported in accepted.records + backup.submissions.records {
+                if let local = records[imported.draftID] {
+                    guard local.sharesAttempt(with: imported), local.agreesAboutAcceptance(with: imported) else {
+                        throw MailAppError.message("备份与本机的发送事务冲突，未替换原资料。")
+                    }
+                    if imported.phase.order > local.phase.order { records[imported.draftID] = imported }
+                } else { records[imported.draftID] = imported }
+            }
+            ledger.records = records.values.sorted { $0.draftID.uuidString < $1.draftID.uuidString }
+
+            var restored = backup.library
+            let localBarriers = Set(old.records.filter { $0.phase != .completed }.map(\.draftID)).union(old.unverifiedDrafts)
+            let importedDraftIDs = Set(restored.drafts.map(\.id))
+            var quarantine = Set<UUID>()
+            for index in restored.drafts.indices {
+                let draft = restored.drafts[index]
+                if localBarriers.contains(draft.id), let local = localDrafts[draft.id] {
+                    restored.drafts[index] = local
+                } else if records[draft.id] == nil {
+                    var matchesTrustedLocal = false
+                    if validCurrentLibrary, let local = localDrafts[draft.id] {
+                        matchesTrustedLocal = try MailSubmissionRecord.digest(of: local) == MailSubmissionRecord.digest(of: draft)
+                    }
+                    if !matchesTrustedLocal { quarantine.insert(draft.id) }
+                }
+            }
+            for id in localBarriers.subtracting(importedDraftIDs).sorted(by: { $0.uuidString < $1.uuidString }) {
+                if let local = localDrafts[id] {
+                    restored.drafts.append(local)
+                }
+            }
+            for draft in restored.drafts {
+                if let record = records[draft.id], !(try record.matchesDraft(draft)) {
+                    throw MailAppError.message("备份草稿与原发送事务不匹配，未替换本机资料。")
+                }
+            }
+            ledger.quarantine(quarantine)
+            let knownAccountAddresses = (existing?.accounts ?? []).reduce(into: [UUID: String]()) { $0[$1.id] = $1.email }
+            for index in restored.accounts.indices {
+                let account = restored.accounts[index]
+                if let originalAddress = knownAccountAddresses[account.id], originalAddress.caseInsensitiveCompare(account.email) != .orderedSame {
+                    throw MailAppError.message("备份将已有邮箱标识关联到不同的邮箱地址，未替换资料或凭据关联。")
+                }
+                restored.accounts[index].enabled = false
+                restored.accounts[index].syncError = nil
+                restored.accounts[index].lastSync = nil
+            }
+            let accountIDs = Set(restored.accounts.map(\.id))
+            guard restored.drafts.allSatisfy({ $0.accountID.map(accountIDs.contains) ?? true }) else {
+                throw MailAppError.message("备份缺少待核对草稿的原邮箱，未替换原草稿或发送记录。")
+            }
+            try MailValidation.validate(restored)
+            let libraryBytes = try Self.encoder.encode(restored)
+            guard libraryBytes.count <= 64 * 1024 * 1024 else { throw MailAppError.message("恢复后的邮件资料超过安全读取预算。") }
+            let acceptedByReceipt = Dictionary(uniqueKeysWithValues: ledger.records
+                .filter { $0.phase != .pending && accountIDs.contains($0.accountID) }.map { ($0.receiptID, $0) })
+            var retainedReceipts: [CachedMessage] = []
+            if let currentCache = try? Self.validateMessages(originalCache) {
+                for item in currentCache {
+                    if let record = acceptedByReceipt[item.id], try record.matchesReceipt(item) { retainedReceipts.append(item) }
+                }
+            }
+
+            beganCommit = true
+            if try !Self.hasInterruptedRestore(root: root) { try writeExclusive(Self.restoreMarkerContents, name: Self.restoreMarkerName) }
+            if ledger.records != old.records || ledger.unverifiedDrafts != old.unverifiedDrafts {
+                try saveSubmissions(ledger, replacing: old, isRestore: true)
+            }
+            try beforeWrite(.library)
+            try replace(libraryBytes, name: "Library.json")
+            try beforeWrite(.cache)
+            try saveMessages(retainedReceipts)
+            try verifyAvailability()
+            guard unlinkat(rootFD, Self.restoreMarkerName, 0) == 0, fsync(rootFD) == 0 else {
+                throw MailAppError.message("邮件备份恢复已写入，事务标记暂未完成，请核对磁盘。")
+            }
+            cacheWarning = nil
+            return (restored, retainedReceipts)
+        } catch {
+            if beganCommit {
+                readFailure = "显式恢复未完成，已停止写入。请保留原资料和备份核对，切勿重复发送。"
+            } else if readFailure == nil { readFailure = previousFailure }
+            throw error
+        }
     }
     func beginOAuthAddition(accountID: UUID) throws -> OAuthAdditionJournal {
         try verifyAvailability()

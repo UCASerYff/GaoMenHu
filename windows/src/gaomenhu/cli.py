@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import VERSION_LABEL
 from .action_transport import descriptor_path
+from .errors import WebView2Unavailable
 from .native import (
     EXTENSION_ORIGIN, browser_from_ancestors, exchange, native_manifest, publish_host, rendezvous_path,
     read_message as _read_message, run_native_host, write_message as _write_message,
@@ -138,6 +139,8 @@ def _serve(data_dir, port, desktop, open_browser=False, smoke_file=None, incomin
     except Exception as exc:
         if smoke_file:
             smoke_file.write_text(str(exc), encoding="utf-8")
+        elif isinstance(exc, WebView2Unavailable):
+            _error(str(exc))
         else:
             _error(f"无法打开搞门户窗口，请检查 Microsoft Edge WebView2 Runtime。\n{exc}")
         return 1

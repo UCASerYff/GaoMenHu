@@ -4,11 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="gao-token" content="__GAO_TOKEN__">
-<title>搞门户 __GAO_VERSION__</title>
+<title>搞门户 · 悬浮启动台</title>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
-<div id="app"></div>
+<main>
+  <h1>悬浮启动台</h1>
+  <label for="site-search">搜索网站</label>
+  <input id="site-search" type="search" placeholder="名称、网址、拼音或简称" disabled>
+  <p id="status" role="status">正在读取网站资料…</p>
+  <ul id="sites" aria-label="网站"></ul>
+  <button id="create-library" type="button" hidden>创建网站资料</button>
+</main>
 <script src="/assets/app.js"></script>
 </body>
 </html>

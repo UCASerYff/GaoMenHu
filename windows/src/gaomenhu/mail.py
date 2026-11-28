@@ -7,6 +7,7 @@ import random
 import re
 import time
 import uuid
+from contextlib import suppress
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -14,6 +15,8 @@ from email.utils import parseaddr
 
 from .errors import AppError
 from .transport import MAX_MAIL_BYTES
+
+SUBMISSION_PHASES = {"pending": 0, "uncertain": 1, "accepted": 2, "completed": 3}
 
 CODE_KEYWORDS = re.compile(r"验证码|verification|verify|code|otp|pin|passcode|one.?time|确认码|安全码|动态码|captcha|校验码", re.I)
 LINK_KEYWORDS = re.compile(r"verify|confirm|activate|token|click|validate|magic|login|auth|reset", re.I)
@@ -273,6 +276,7 @@ class MailStore:
         self.library_path = self.root / "Library.json"
         self.cache_path = self.root / "MailCache.json"
         self.submission_path = self.root / "MailSubmissions.json"
+        self.submission_marker = self.root / ".MailSubmissions.initialized"
         self.authorized = set()
         self.library = None
         self.messages = []
@@ -283,7 +287,7 @@ class MailStore:
         if self.library_path.exists():
             self.library = json.loads(self.library_path.read_text(encoding="utf-8"))
         else:
-            if self.cache_path.exists() or self.submission_path.exists():
+            if self.cache_path.exists() or self.submission_path.exists() or self.submission_marker.exists():
                 raise AppError("邮件资料缺失，已停止写入。")
             self.library = {
                 "schemaVersion": 1,
@@ -295,13 +299,29 @@ class MailStore:
             }
             self._write_library()
         self.messages = json.loads(self.cache_path.read_text(encoding="utf-8")) if self.cache_path.exists() else []
-        self.submissions = json.loads(self.submission_path.read_text(encoding="utf-8")) if self.submission_path.exists() else []
+        submission_exists = self.submission_path.exists()
+        if not submission_exists and (self.submission_marker.exists() or isinstance(self.messages, list) and
+                any(isinstance(message, dict) and message.get("folder") == "__local_sent__" for message in self.messages)):
+            raise AppError("本机发送记录缺失，已停止写入。请保留现有资料并检查备份。")
+        self.submissions = json.loads(self.submission_path.read_text(encoding="utf-8")) if submission_exists else []
         if self.library.get("schemaVersion") != 1 or any(not isinstance(self.library.get(key), list) for key in ("accounts", "identities", "platforms", "drafts")):
             raise AppError("邮件资料格式无效或版本过新，已停止写入。")
         if not isinstance(self.messages, list) or not isinstance(self.submissions, list):
             raise AppError("邮件缓存或发送记录格式无效，已停止写入。")
+        if any(not isinstance(entry, dict) or not isinstance(entry.get("draftID"), str)
+               or not isinstance(entry.get("id"), str) or entry.get("phase") not in SUBMISSION_PHASES
+               for entry in self.submissions):
+            raise AppError("发送记录格式无效，已停止写入。")
         if not isinstance(self.library.get("preferences"), dict):
             raise AppError("邮件偏好资料格式无效，已停止写入。")
+        if submission_exists:
+            try:
+                if not self.submission_marker.exists():
+                    self._mark_submissions_initialized()
+                self._prune_completed_drafts()
+            except OSError:
+                # Retain the old draft on disk and leave its send barrier in place.
+                pass
         return self.library
 
     def save_account(self, account):
@@ -399,7 +419,7 @@ class MailStore:
     def save_draft(self, draft):
         self._ensure()
         draft_id = draft.get("id") or str(uuid.uuid4())
-        if any(item["draftID"] == draft_id and item["phase"] in ("accepted", "completed", "uncertain") for item in self.submissions):
+        if self.submission(draft_id):
             raise AppError("此邮件已进入发送记录。请核对状态后新建草稿。")
         attachments = draft.get("attachments") or []
         if not isinstance(attachments, list) or len(attachments) > 24:
@@ -427,34 +447,76 @@ class MailStore:
             "attachments": attachments,
             "updatedAt": time.time(),
         }
-        drafts = self.library["drafts"]
-        for index, existing in enumerate(drafts):
-            if existing["id"] == draft_id:
-                drafts[index] = cleaned
-                break
-        else:
-            drafts.append(cleaned)
-        self._write_library()
+        drafts = list(self.library["drafts"])
+        index = next((index for index, item in enumerate(drafts) if item["id"] == draft_id), len(drafts))
+        drafts[index:index + 1] = [cleaned]
+        self._replace_drafts(drafts)
         return cleaned
+
+    def _replace_drafts(self, drafts):
+        previous = self.library["drafts"]
+        self.library["drafts"] = drafts
+        try:
+            self._write_library()
+        except OSError:
+            self.library["drafts"] = previous
+            raise
+
+    def submission(self, draft_id):
+        records = (entry for entry in self.submissions if entry["draftID"] == draft_id)
+        return max(records, key=lambda entry: SUBMISSION_PHASES[entry["phase"]], default=None)
+
+    def sent_copies(self):
+        return {message["id"]: message for message in self.messages
+                if message.get("folder") == "__local_sent__" and message.get("loaded")}
+
+    def has_sent_copy(self, record, draft, copies):
+        receipt_id = "__local_sent__|" + record["id"]
+        message = copies.get(receipt_id)
+        return message is not None and (draft is None or all(
+            message.get(key) == draft.get(key)
+            for key in ("accountID", "subject", "body", "attachments", "bcc", "inReplyTo", "updatedAt")))
 
     def stage_submission(self, draft_id):
         self._ensure()
-        if any(item["draftID"] == draft_id and item["phase"] in ("accepted", "completed", "uncertain") for item in self.submissions):
+        if self.submission(draft_id):
             raise AppError("这封邮件已经进入发送记录，没有重复提交。")
         record = {"id": str(uuid.uuid4()), "draftID": draft_id, "phase": "pending", "createdAt": time.time()}
-        self.submissions.append(record)
-        self._write_submissions()
-        record["phase"] = "accepted"
-        self._write_submissions()
+        self.replace_submissions([*self.submissions, record])
         return record
+
+    def replace_submissions(self, records):
+        previous = self.submissions
+        self.submissions = records
+        try:
+            self._write_submissions()
+        except OSError:
+            self.submissions = previous
+            raise
+
+    def update_submission(self, record, **updates):
+        updated = {**record, **updates}
+        self.replace_submissions([updated if entry["id"] == record["id"] else entry for entry in self.submissions])
+        return updated
 
     def complete_submission(self, submission_id):
         for record in self.submissions:
             if record["id"] == submission_id:
-                record["phase"] = "completed"
-                self._write_submissions()
-                return record
+                return self.update_submission(record, phase="completed")
         raise AppError("找不到发送记录。")
+
+    def remove_sent_draft(self, draft_id):
+        drafts = [draft for draft in self.library["drafts"] if draft["id"] != draft_id]
+        if len(drafts) != len(self.library["drafts"]):
+            self._replace_drafts(drafts)
+
+    def _prune_completed_drafts(self):
+        completed = {entry["draftID"]: entry for entry in self.submissions if entry["phase"] == "completed"}
+        copies = self.sent_copies()
+        drafts = [draft for draft in self.library["drafts"] if not (
+            (record := completed.get(draft["id"])) and self.has_sent_copy(record, draft, copies))]
+        if len(drafts) != len(self.library["drafts"]):
+            self._replace_drafts(drafts)
 
     def account(self, account_id):
         return self._record(self.library["accounts"], account_id, "邮箱不存在。")
@@ -500,7 +562,8 @@ class MailStore:
     def delete_record(self, kind, record_id):
         if kind not in ("identities", "platforms", "drafts"):
             raise AppError("资料类型无效。")
-        if kind == "drafts" and any(entry["draftID"] == record_id and entry["phase"] in ("accepted", "uncertain") for entry in self.submissions):
+        if kind == "drafts" and (record := self.submission(record_id)) and (
+                record["phase"] != "completed" or not self.has_sent_copy(record, self.draft(record_id), self.sent_copies())):
             raise AppError("这封邮件的发送状态仍需核对。")
         self.library[kind].remove(self._record(self.library[kind], record_id, "资料不存在。"))
         if kind == "identities":
@@ -547,10 +610,27 @@ class MailStore:
         self._atomic(self.cache_path, self.messages)
 
     def _write_submissions(self):
+        if not self.submission_marker.exists():
+            if not self.submission_path.exists():
+                self._atomic(self.submission_path, [])
+            self._mark_submissions_initialized()
+        if not self.submission_path.exists():
+            raise OSError("Mail submission ledger is missing")
         self._atomic(self.submission_path, self.submissions)
+
+    def _mark_submissions_initialized(self):
+        self._atomic(self.submission_marker, {"schemaVersion": 1})
 
     def _atomic(self, path: Path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(temporary, path)
+        handle = temporary.open("x", encoding="utf-8")
+        try:
+            with handle:
+                json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)

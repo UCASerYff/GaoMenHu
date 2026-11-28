@@ -14,7 +14,6 @@ from .centers import download_route, mail_route
 from .errors import AppError, RecoveryError
 from .launcher import PORTAL_MIME, launcher_runtime_state, portal_asset, portal_document, reveal_data_directory
 from .models import decode_library
-from .transport import authorization_url
 
 
 LIBRARY_CHANGES = {
@@ -88,9 +87,7 @@ class PortalServer:
                 return
         if path == "/float":
             page = (asset_root() / "index.html").read_text(encoding="utf-8")
-            page = page.replace("__GAO_TOKEN__", self.service.page_token).replace("__GAO_VERSION__", VERSION_LABEL)
-            if path == "/float":
-                page = page.replace("<body>", '<body class="float-mode">', 1)
+            page = page.replace("__GAO_TOKEN__", self.service.page_token)
             self._bytes(handler, 200, page.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path.startswith("/assets/"):
@@ -288,12 +285,6 @@ class PortalServer:
             if path == "/api/downloads/settings" and self.appearance_changed:
                 self.appearance_changed("/downloads")
             return response
-        if path == "/api/mail/oauth-url":
-            return {"ok": True, "url": authorization_url(
-                payload.get("provider"), payload.get("clientID") or "", payload.get("redirectURI") or "http://127.0.0.1/oauth",
-                payload.get("state") or "state", payload.get("verifier") or "verifier-verifier-verifier", payload.get("nonce") or "nonce",
-                payload.get("tenant") or "common", payload.get("loginHint") or "",
-            )}
         if path.startswith("/api/mail/"):
             result = mail_route(service, path.removeprefix("/api/mail/"), payload)
             if path == "/api/mail/settings" and self.mail_panel_changed:

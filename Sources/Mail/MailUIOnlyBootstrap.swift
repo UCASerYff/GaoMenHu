@@ -550,6 +550,7 @@ enum PortalMailUIOnlyBootstrap {
                   receipt.storageMarkerSHA256 == digest(marker), receipt.initialIdentityCount == 0, receipt.initialAccountCount == 0,
                   receipt.initialPlatformCount == 0, receipt.initialDraftCount == 0, receipt.initialMessageCount == 0,
                   targetDefaults.object(forKey: MailStorage.evidenceKey(root: target)) as? Data == marker else { throw issue() }
+            if try MailStorage.hasInterruptedRestore(root: target) { return .ready }
             let library = try MailStorage.decoder.decode(MailLibrary.self, from: readRecord(target.appendingPathComponent("Library.json"), maximum: 64 * 1024 * 1024).data)
             try MailValidation.validate(library)
             let messages = try MailStorage.validateMessages(readRecord(target.appendingPathComponent("MailCache.json"), maximum: 512 * 1024 * 1024).data)

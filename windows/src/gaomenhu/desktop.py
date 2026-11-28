@@ -5,13 +5,15 @@ import ctypes
 import json
 import logging
 import queue
+import sys
 import threading
 import time
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import MARKETING_VERSION
-from .errors import AppError
+from .errors import AppError, WebView2Unavailable
 from .server import asset_root
 
 WINDOWS = {
@@ -23,6 +25,57 @@ WINDOWS = {
     "/mail#floating": ("搞门户 · 邮件 · 悬浮窗", 450, 530, (350, 350)),
 }
 LOG = logging.getLogger(__name__)
+WEBVIEW2_LOADER = Path("lib", "runtimes", "win-x64", "native", "WebView2Loader.dll")
+WEBVIEW2_RUNTIME_ERROR = "无法启动搞门户窗口。请安装或修复 Microsoft Edge WebView2 Evergreen Runtime（x64），然后重新打开搞门户。"
+
+
+def installed_webview2_version(loader_path):
+    """Probe the system Runtime through the same x64 loader as the desktop control."""
+    try:
+        loader = ctypes.WinDLL(str(loader_path))
+        probe = loader.GetAvailableCoreWebView2BrowserVersionString
+        probe.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p))
+        probe.restype = ctypes.c_long
+        free = ctypes.WinDLL("ole32").CoTaskMemFree
+        free.argtypes = (ctypes.c_void_p,)
+        free.restype = None
+    except (OSError, AttributeError) as exc:
+        raise WebView2Unavailable("无法读取搞门户的 x64 WebView2 Loader。请重新安装完整的 Windows 安装包。") from exc
+
+    version = ctypes.c_void_p()
+    try:
+        if probe(None, ctypes.byref(version)) < 0 or not version.value:
+            raise WebView2Unavailable(WEBVIEW2_RUNTIME_ERROR)
+        return ctypes.wstring_at(version).strip()
+    finally:
+        if version.value:
+            free(version)
+
+
+def require_webview2():
+    if getattr(sys, "frozen", False):
+        package = Path(sys._MEIPASS) / "webview"
+    else:
+        spec = find_spec("webview")
+        if spec is None or spec.origin is None:
+            raise WebView2Unavailable("无法读取搞门户的 Windows 界面依赖。请重新安装完整的 Windows 安装包。")
+        package = Path(spec.origin).parent
+    if not installed_webview2_version(package / WEBVIEW2_LOADER):
+        raise WebView2Unavailable(WEBVIEW2_RUNTIME_ERROR)
+
+    # pywebview 6.1 can import and initialize MSHTML even with gui="edgechromium"
+    # if its registry check fails. Block the import in source runs as well.
+    sys.modules.setdefault("webview.platforms.mshtml", None)
+    try:
+        import webview
+        from webview.guilib import initialize
+
+        backend = initialize("edgechromium")
+    except Exception as exc:
+        raise WebView2Unavailable(WEBVIEW2_RUNTIME_ERROR) from exc
+    if getattr(backend, "renderer", None) != "edgechromium":
+        raise WebView2Unavailable(WEBVIEW2_RUNTIME_ERROR)
+    return webview
 
 
 def local_window_key(path):
@@ -64,19 +117,21 @@ class Desktop:
         self.webview = None
 
     def run(self):
-        import webview
         from .floating import enable_per_monitor_dpi
 
         enable_per_monitor_dpi()
+        webview = require_webview2()
         self.webview = webview
         webview.settings["ALLOW_DOWNLOADS"] = True
         webview.settings["ALLOW_FILE_URLS"] = False
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-        main = self._create("/", hidden=bool(self.smoke_file))
+        main = self._create("/", hidden=True)
         main.events.closing += self._close_main
         try:
             webview.start(self._after_start, gui="edgechromium", private_mode=False,
                           storage_path=str(self.service.data_dir.with_name(self.service.data_dir.name + ".webview")))
+            if not self.ready.is_set():
+                raise WebView2Unavailable(WEBVIEW2_RUNTIME_ERROR)
         finally:
             self.stop.set()
             self.dock_open_requests.put(None)
@@ -152,6 +207,12 @@ class Desktop:
         return window
 
     def _after_start(self):
+        main = self.windows["/"]
+        if not main.events.loaded.wait(30) or self.webview.renderer != "edgechromium":
+            self._destroy_windows()
+            return
+        if not self.smoke_file:
+            main.show()
         self.ready.set()
         if self.smoke_file:
             self._smoke()
@@ -195,6 +256,7 @@ class Desktop:
                 raise RuntimeError("WebView2 did not load the local portal")
             result = window.evaluate_js("""({title:document.title, launcher:!!document.querySelector('.workspace-shell #launcherButton'),
                 bridge:!!window.pywebview?.api, token:!!document.querySelector('meta[name=gao-token]')})""")
+            result["renderer"] = self.webview.renderer
             routes = {"/settings": "body.settings-window #launcherSettingsTabs", "/downloads": ".download-window .download-tabs",
                       "/mail": ".mail-window .mail-nav", "/mail#floating": ".floating"}
             for path, selector in routes.items():

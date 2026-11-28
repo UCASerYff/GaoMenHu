@@ -1,6 +1,7 @@
 """Exercise the normal mail window with isolated cached messages in Chromium."""
 
 from test_launcher_ui import launcher_page, pytestmark
+from gaomenhu.centers import mail_route
 
 
 def test_cached_inbox_search_filters_and_reader(launcher_page, tmp_path, monkeypatch):
@@ -135,4 +136,22 @@ def test_uncertain_submission_disables_sending_the_same_draft_again(launcher_pag
     assert not page.js("gaoCloseState().draft")
     page.key("Escape", "Escape", 27)
     page.until("!document.querySelector('dialog[open]')")
+    assert not page.errors
+
+
+def test_recovered_legacy_draft_is_readable_without_send_controls(launcher_page):
+    page, service, _, origin = launcher_page
+    mail_route(service, "restore", {"library": {
+        "format": "GaoMenHu-Windows-Mail", "schemaVersion": 1,
+        "identities": [], "platforms": [], "accounts": [],
+        "drafts": [{"id": "old-draft", "subject": "迁移夹具", "body": "恢复为可查看文本"}],
+    }})
+    page.call("Page.navigate", url=origin + "/mail")
+    page.until("!!document.querySelector('[data-mail-route=drafts]')")
+    page.click("[data-mail-route=drafts]")
+    assert not page.js("Boolean(document.querySelector('[aria-label=继续写]'))")
+    page.click("[aria-label=查看发送状态]")
+    page.until("document.querySelector('dialog[open] textarea[readonly]')?.value === '恢复为可查看文本'")
+    assert page.js("document.querySelector('dialog[open]').textContent.includes('请先在邮箱网页核对')")
+    assert not page.js("Boolean(document.querySelector('dialog[open] [aria-label=\"发送…\"]'))")
     assert not page.errors

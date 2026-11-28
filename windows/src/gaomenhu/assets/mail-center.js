@@ -41,6 +41,13 @@ if (center === "mail") window.gaoSaveDraftBeforeClose = async () => {
 };
 
 function accountById(id) { return mail.state.accounts.find(account => account.id === id); }
+function submissionFor(id) { return mail.state.submissions.find(record => record.draftID === id); }
+function visibleDrafts() {
+  return mail.state.drafts.filter(draft => {
+    const record = submissionFor(draft.id);
+    return record?.phase !== "completed" || !record.hasSentCopy;
+  });
+}
 function identityById(id) { return mail.state.identities.find(identity => identity.id === id); }
 function accountLabel(account) { return account.displayName || account.email; }
 const shortMailDate = new Intl.DateTimeFormat("zh-CN", {dateStyle:"short"});
@@ -226,7 +233,7 @@ function renderMail() {
       button("邮件设置", showMailSettings, {symbol:"gear",toolbar:true,className:"compact-action"}))));
   const accountIDs = new Set(filteredAccounts().map(account=>account.id));
   const counts = {inbox:unread().filter(message=>accountIDs.has(message.accountID)).length, accounts:mail.state.accounts.length, platforms:mail.state.platforms.length,
-    drafts:mail.state.drafts.filter(draft => !mail.state.submissions.some(record => record.draftID === draft.id && record.phase === "completed")).length};
+    drafts:visibleDrafts().length};
   const scope = select([["","全部身份"],...mail.state.identities.map(identity => [identity.id,identity.name])],mail.identity);
   scope.setAttribute("aria-label", "筛选身份");
   scope.addEventListener("change", () => {
@@ -725,24 +732,48 @@ function messageDetail(message) {
     actions,codeSection,content);
 }
 
+async function showDraftSubmission(record, hasDraft) {
+  const draft = hasDraft ? (await api("draft-read", {id:record.draftID})).draft : null;
+  const status = record.canFinalize ? "邮件已提交，可以重试保存本机发送记录。重试只写入本地。" :
+    record.phase === "completed" ? "发送已完成。此处保留草稿内容供查阅。" :
+      record.origin ? "备份无法证明这封邮件目前尚未发送。请先在邮箱网页核对。" :
+        "本机未记录服务商确认。请到邮箱网页核对，避免重复发送。";
+  sheet("邮件发送状态", status, draft ? [
+    el("strong", {}, draft.subject || "（无主题）"),
+    el("small", {}, "收件人：" + valuesText(draft.to)),
+    field("草稿正文", el("textarea", {readonly:"", rows:8}, draft.body || "")),
+    ...(draft.attachments || []).map(part => button("保存附件 " + part.filename,
+      () => saveFile(part.filename, part.base64, part.type, true))),
+  ] : [], close => [
+    button("关闭", close),
+    record.canFinalize && button("重试本地保存", async () => {
+      await mutateMail("retry-local-save", {draftID:record.draftID});
+      close(); flash("本机发送记录已保存。");
+    }, {primary:true}),
+  ]);
+}
+
 function renderDrafts() {
-  const drafts=mail.state.drafts.slice().reverse().filter(draft=>!mail.state.submissions.find(record=>record.draftID===draft.id&&record.phase==="completed"));
+  const drafts = visibleDrafts().slice().reverse();
+  const draftIDs = new Set(mail.state.drafts.map(draft => draft.id));
+  const pendingCopies = mail.state.submissions.filter(record => record.canFinalize && !draftIDs.has(record.draftID));
   mailBody.replaceChildren(titleHeading("草稿",`${drafts.length} 份草稿`));
-  if (!drafts.length) {
+  if (!drafts.length && !pendingCopies.length) {
     mailBody.append(empty("file","还没有草稿","编辑中的邮件可以存为本机草稿。"));
     return;
   }
   mailBody.append(el("div",{class:"content"},drafts.map(draft=>{
-    const record=mail.state.submissions.find(record=>record.draftID===draft.id&&["accepted","uncertain"].includes(record.phase));
+    const record = submissionFor(draft.id);
     return el("article",{class:"card"},el("div",{class:"row between"},el("div",{class:"title-copy"},
       el("h3",{},draft.subject||"（无主题）"),el("small",{},draft.to?.length?"发给："+valuesText(draft.to):"尚未填写收件人"),
       el("small",{},displayDate(draft.updatedAt,true))),
       el("div",{class:"actions"},record
-        ? button("查看发送状态",()=>sheet("正在核对发送状态","本机未记录服务商确认。请到邮箱网页核对，避免重复发送。"))
+        ? button("查看发送状态",()=>showDraftSubmission(record, true))
         : button("继续写",()=>mailComposer(draft.id)),
         button("删除…",()=>confirmSheet("删除这份草稿？",null,"删除草稿",()=>mutateMail("record-delete",{kind:"drafts",id:draft.id}),true),
           {danger:true,disabled:Boolean(record)}))));
-  })));
+  }), pendingCopies.map(record => el("div", {class:"card row between"}, "邮件已提交，等待保存本机发送记录。",
+    button("查看发送状态", () => showDraftSubmission(record, false))))));
 }
 
 function quoteMessage(message) {
@@ -896,13 +927,14 @@ async function mailComposer(draftId, reply, kind) {
           await api("send",{draftID:ready.id});
         } catch(error) {
           try { await refreshMail(); } catch { /* Keep the original send or save error. */ }
-          locked=mail.state.submissions.some(record=>record.draftID===draftIdentity&&["accepted","uncertain","completed"].includes(record.phase));
+          const record = submissionFor(draftIdentity);
+          locked = Boolean(record);
           if (locked) {
             for (const editor of [...editors,chooser]) editor.disabled=true;
             renderAttachments();
             dialog.querySelector('[aria-label="发送…"]').disabled=true;
             dialog.querySelector('[aria-label="存为草稿"]').disabled=true;
-            saveStatus("error","发送状态待核对");
+            saveStatus("error", record.canFinalize ? "邮件已提交 · 可从草稿重试本地保存" : "发送状态待核对");
           } else if (status.dataset.state !== "error") saveStatus("saved","草稿已保存到本机");
           throw error;
         } finally { sending=false; }
@@ -1020,7 +1052,7 @@ function showMailSettings(initial="module") {
 
 function mailBackup() {
   const source=el("input",{type:"file",accept:".json,application/json"});
-  sheet("邮件资料备份",null,[el("p",{},"备份包含邮箱设置、身份、关联平台及草稿。邮箱密码和令牌保存在本机。"),
+  sheet("邮件资料备份",null,[el("p",{},"备份包含邮箱设置、身份、关联平台、草稿和防重复发送记录。邮箱密码和令牌保存在本机。"),
     field("选择备份文件",source)],close=>[
     button("返回",close),button("导出资料备份",async()=>{
       const result=await api("backup");
@@ -1029,8 +1061,10 @@ function mailBackup() {
     button("恢复资料…",async()=>{
       const file=source.files[0];if (!file||file.size>25000000) throw new Error("请选择不超过 25 MB 的邮件备份 JSON 文件。");
       const library=JSON.parse(await file.text());
-      if (!window.confirm("将把备份中的身份、平台、草稿及缺少的邮箱合并到当前资料。继续？")) return;
-      await mutateMail("restore",{library});close();flash("邮件资料已合并。");
+      if (!window.confirm("将把备份资料合并到当前资料。新导入且无法确认发送状态的草稿仅供查阅。继续？")) return;
+      const result = await mutateMail("restore",{library});
+      close();
+      flash(result.quarantinedDrafts ? `邮件资料已合并。 ${result.quarantinedDrafts} 份草稿待核对发送状态。` : "邮件资料已合并。");
     },{primary:true}),
   ]);
 }

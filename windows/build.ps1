@@ -40,10 +40,15 @@ try {
     $portalAssets = (Resolve-Path -LiteralPath "..\Resources").Path
     $windowsAssets = (Resolve-Path -LiteralPath "src\gaomenhu\assets").Path
     $mark = Join-Path $releaseAssets "Mark.png"
-    Invoke-Checked $Python ($common + @("--name", "GaoMenHu", "--onedir", "--windowed", "--collect-all", "webview", "--collect-all", "pythonnet",
-        "--collect-all", "clr_loader", "--add-data", "$windowsAssets;gaomenhu_assets", "--add-data", "$icon;gaomenhu_assets",
+    $otherWebviewBackends = foreach ($backend in @("android", "cef", "cocoa", "gtk", "mshtml", "qt")) {
+        "--exclude-module", "webview.platforms.$backend"
+    }
+    Invoke-Checked $Python ($common + $otherWebviewBackends + @("--name", "GaoMenHu", "--onedir", "--windowed",
+        "--additional-hooks-dir", (Join-Path $PSScriptRoot "hooks"),
+        "--add-data", "$windowsAssets;gaomenhu_assets", "--add-data", "$icon;gaomenhu_assets",
         "--add-data", "$portalAssets;gaomenhu_portal", "--add-data", "$mark;gaomenhu_portal",
         "--workpath", "build\release-gui", "--specpath", "build\release-gui", "launch.py"))
+    Invoke-Checked $Python @("tests\check_packaged_webview.py", (Join-Path $releaseBin "GaoMenHu\GaoMenHu.exe"))
     Invoke-Checked $Python ($common + @("--name", "GaoMenHu-bridge", "--onefile", "--console",
         "--workpath", "build\release-bridge", "--specpath", "build\release-bridge", "bridge.py"))
     Copy-Item -LiteralPath (Join-Path $releaseBin "GaoMenHu-bridge.exe") -Destination (Join-Path $releaseBin "GaoMenHu-cli.exe") -Force

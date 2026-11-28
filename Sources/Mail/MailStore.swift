@@ -37,7 +37,7 @@ import UniformTypeIdentifiers
     @Published private(set) var authorizedHostAccounts = Set<UUID>()
     private var authorizationConfigurations: [UUID: String] = [:]
     private var automaticallySynchronizedAccounts = Set<UUID>()
-    init(root: URL? = nil, oauth: OAuthManager? = nil, startTimer: Bool = false, blockedBecause: String? = nil, evidenceDefaults: MailStorageDefaults? = UserDefaults.standard,
+    init(root: URL? = nil, oauth: OAuthManager? = nil, blockedBecause: String? = nil, evidenceDefaults: MailStorageDefaults? = UserDefaults.standard,
          checkBrowserConnection: @escaping (TransportConnection) async throws -> Void = { try await MailTransport.testConnection($0) },
          readGoogleClientSecret: @escaping () throws -> String? = { try MailCredentialVault.read("oauth.googleClientSecret") },
          sendMail: @escaping (TransportConnection, TransportOutgoing, String?) async throws -> TransportSendResult = { try await MailTransport.send($0, message: $1, sentFolder: $2) },
@@ -56,9 +56,6 @@ import UniformTypeIdentifiers
         }
         // Opening this native module is cache-only. Imported OAuth journals
         // and Keychain items remain untouched until an explicit recovery review.
-        // startTimer is retained for source/API compatibility; even true cannot
-        // start polling before a connection succeeds in this host session.
-        _ = startTimer
     }
     func isHostConnectionAuthorized(accountID: UUID) -> Bool {
         guard let account = account(accountID) else { return false }
@@ -193,6 +190,10 @@ import UniformTypeIdentifiers
     func deleteAccount(_ id: UUID) {
         do {
             guard !busy.contains(id) && !sending && !detailBusy.contains(where:{$0.hasPrefix(id.uuidString + "|")}) else { throw MailAppError.message("邮箱正在同步、读取或发送，请稍后再移除。") }
+            let ledger = try storage.loadSubmissions()
+            guard !ledger.records.contains(where: { $0.accountID == id && $0.phase != .completed }) else {
+                throw MailAppError.message("此邮箱仍有待核对或待本地保存的发送事务。可以先停用收发，暂时保留原邮箱与草稿。")
+            }
             var v = library; v.accounts.removeAll {$0.id == id}
             for i in v.platforms.indices where v.platforms[i].accountID == id { v.platforms[i].accountID = nil; v.platforms[i].history.append(PlatformHistory(text:"已移除原邮箱，保留平台记录")) }
             for i in v.drafts.indices where v.drafts[i].accountID == id { v.drafts[i].accountID = nil }
@@ -238,13 +239,19 @@ import UniformTypeIdentifiers
             guard try record.matchesDraft(input) else { throw MailAppError.message("此草稿已有发送事务，不能修改后再次发送。请先核对发送状态。") }
             return // The original draft/receipt is already durable; never resurrect it.
         }
+        if ledger.unverifiedDrafts.contains(input.id) {
+            guard try storage.hasDurableDraftMatching(input) else {
+                throw MailAppError.message("备份草稿的发送历史无法确认，内容只供核对，不能修改或重发。")
+            }
+            return
+        }
         var d = input; d.updatedAt = Date(); var v = library
         if let i = v.drafts.firstIndex(where:{$0.id == d.id}) { v.drafts[i] = d } else { v.drafts.append(d) }
         try commit(v)
     }
     func deleteDraft(_ id: UUID) {
         do {
-            guard try submissionState(for: id) == nil else { throw MailAppError.message("此草稿已有发送事务，请先核对发送状态；不能当普通草稿删除。") }
+            guard try submissionState(for: id) == nil else { throw MailAppError.message("此草稿的发送历史需要保留核对，不能当普通草稿删除。") }
             var v = library; v.drafts.removeAll { $0.id == id }; try commit(v)
         } catch { publish(error) }
     }
@@ -489,16 +496,26 @@ import UniformTypeIdentifiers
         } catch { publish(error) }
     }
     func submissionStates() throws -> [UUID: MailSubmissionState] {
-        let ledger = try storage.loadSubmissions()
+        let ledger = try currentSubmissions()
         var result: [UUID: MailSubmissionState] = [:]
-        for record in ledger.records {
-            if let accepted = volatileAcceptedSubmissions[record.draftID] {
-                guard accepted.draftDigest == record.draftDigest, accepted.receiptDigest == record.receiptDigest,
-                      record.phase != .completed else { throw MailAppError.message("发送恢复记录与本次接受结果不匹配，请保留草稿核对。") }
-                result[record.draftID] = accepted.state
-            } else { result[record.draftID] = record.state }
+        for id in ledger.unverifiedDrafts {
+            result[id] = MailSubmissionState(draftID: id, phase: .unverified, acceptedAt: nil, warning: nil)
         }
+        for record in ledger.records { result[record.draftID] = record.state }
         return result
+    }
+
+    private func currentSubmissions() throws -> MailSubmissionLedger {
+        var ledger = try storage.loadSubmissions()
+        for index in ledger.records.indices {
+            let record = ledger.records[index]
+            if let accepted = volatileAcceptedSubmissions[record.draftID] {
+                guard accepted.accountID == record.accountID, accepted.draftDigest == record.draftDigest, accepted.receiptDigest == record.receiptDigest,
+                      record.phase != .completed else { throw MailAppError.message("发送恢复记录与本次接受结果不匹配，请保留草稿核对。") }
+                ledger.records[index] = accepted
+            }
+        }
+        return ledger
     }
     func submissionStates(for draftIDs: [UUID]) throws -> [UUID: MailSubmissionState] {
         let ids = Set(draftIDs); return try submissionStates().filter { ids.contains($0.key) }
@@ -507,7 +524,7 @@ import UniformTypeIdentifiers
     /// This path has no credential lookup, connection, SMTP, or sent-folder APPEND.
     func retrySubmissionLocalSave(draftID: UUID) throws {
         guard !sending else { throw MailAppError.message("请等待当前发送结束后，只重试本地保存。") }
-        guard let state = try submissionState(for: draftID), state.phase != .pending else {
+        guard let state = try submissionState(for: draftID), state.phase == .accepted || state.phase == .completed else {
             throw MailAppError.message("发送状态待确认，请在服务商的已发送中人工核对；不能重发或把未知结果标为已发送。")
         }
         defer { submissionRevision += 1 }
@@ -571,7 +588,12 @@ import UniformTypeIdentifiers
         if let warning = record.state.warning { problem = warning }
     }
     func send(_ draft: MailDraft) async throws {
-        guard try submissionState(for: draft.id) == nil else { throw MailAppError.message("此草稿已有发送事务，不能再次发送。已接受的邮件只能重试本地保存；状态待确认时请人工核对服务商的已发送。") }
+        if let state = try submissionState(for: draft.id) {
+            if state.phase == .unverified {
+                throw MailAppError.message("备份无法验证此草稿的发送历史。请人工核对服务商的已发送；此草稿不能直接发送。")
+            }
+            throw MailAppError.message("此草稿已有发送事务，不能再次发送。已接受的邮件只能重试本地保存；状态待确认时请人工核对服务商的已发送。")
+        }
         guard !sending, let a = account(draft.accountID), a.enabled else { throw MailAppError.message("请选择已启用收发的邮箱。") }
         let to = MailValidation.recipients(draft.to), cc = MailValidation.recipients(draft.cc), bcc = MailValidation.recipients(draft.bcc)
         guard !(to+cc+bcc).isEmpty, (to+cc+bcc).allSatisfy(MailValidation.address) else { throw MailAppError.message("请检查收件人地址，多个地址使用逗号分隔。") }
@@ -582,7 +604,8 @@ import UniformTypeIdentifiers
         let attachments = try readSubmissionAttachments(draft), attemptedAt = Date()
         let receipt = try submissionReceipt(draft: draft, attachments: attachments, date: attemptedAt)
         var ledger = try storage.loadSubmissions()
-        guard !ledger.records.contains(where: { $0.draftID == draft.id }) else { throw MailAppError.message("此草稿已有发送事务，未重复发送。") }
+        guard !ledger.unverifiedDrafts.contains(draft.id),
+              !ledger.records.contains(where: { $0.draftID == draft.id }) else { throw MailAppError.message("此草稿已有发送保护记录，未发送。") }
         var record = MailSubmissionRecord(draftID: draft.id, accountID: a.id, draftDigest: try MailSubmissionRecord.digest(of: draft), receiptDigest: try MailSubmissionRecord.digest(of: receipt), attemptedAt: attemptedAt)
         ledger.records.append(record)
         try storage.saveSubmissions(ledger) // Durable metadata BEFORE any credential/network resolution.
@@ -614,18 +637,44 @@ import UniformTypeIdentifiers
     func exportBackup() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = "搞门户-邮件资料备份.json"; panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try MailStorage.encoder.encode(library).write(to:url,options:.atomic); notice = "资料备份已导出（不含密码与邮件缓存）" } catch { publish(error) }
+        do { try backupData().write(to:url,options:.atomic); notice = "资料备份已导出（含防重复发送记录，不含密码、令牌与邮件缓存）" } catch { publish(error) }
+    }
+    func backupData() throws -> Data {
+        guard !sending, compose == nil else { throw MailAppError.message("请先关闭写信窗口并等待当前发送结束，再导出已保存的资料。") }
+        return try MailBackup.encode(library: library, submissions: currentSubmissions())
+    }
+    func restore(_ backup: MailBackup) throws {
+        guard busy.isEmpty && detailBusy.isEmpty && !sending && compose == nil else {
+            throw MailAppError.message("请关闭写信窗口，并等待当前收发和读取结束。")
+        }
+        let (restored, retainedReceipts) = try storage.restore(backup, volatileAcceptance: Array(volatileAcceptedSubmissions.values))
+        library = restored; messages = retainedReceipts
+        volatileAcceptedSubmissions.removeAll()
+        volatileSubmissionReceipts.removeAll()
+        stopAutomaticSynchronization()
+        authorizedHostAccounts.removeAll()
+        authorizationConfigurations.removeAll()
+        folders.removeAll()
+        identityFilter = nil; mailboxFilter = nil; selectedMessageID = nil
+        submissionRevision += 1
+        notice = "资料已恢复，请重新检查邮箱授权和待核对草稿"
     }
     func restoreBackup() {
         guard busy.isEmpty && detailBusy.isEmpty && !sending && compose == nil else { problem = "请关闭写信窗口，并等待当前收发和读取结束。"; return }
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]; panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            var incoming = try MailStorage.decoder.decode(MailLibrary.self,from:Data(contentsOf:url)); try MailValidation.validate(incoming)
-            let alert = NSAlert(); alert.messageText = "恢复资料备份？"; alert.informativeText = "将替换当前的身份、邮箱资料、平台记录和草稿，并清空当前邮件视图。导入文件内有 \(incoming.accounts.count) 个邮箱、\(incoming.platforms.count) 条平台记录。此操作不会创建自动备份。恢复后邮箱设为仅登记，请重新检查收发授权。"; alert.addButton(withTitle:"恢复"); alert.addButton(withTitle:"取消")
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw MailAppError.message("请选择本机的普通邮件备份文件。")
+            }
+            let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }
+            let incoming = try MailBackup.decode(file.read(upToCount: MailBackup.maximumBytes + 1) ?? Data())
+            let alert = NSAlert(); alert.messageText = "恢复资料备份？"
+            let legacy = incoming.isLegacy ? "旧格式无发送记录。\n" : ""
+            alert.informativeText = legacy + "将恢复 \(incoming.library.accounts.count) 个邮箱、\(incoming.library.platforms.count) 条平台记录及草稿，保留本机发送记录，并清理普通缓存。无法核验发送历史的新导入草稿只供核对。恢复后的邮箱设为仅登记，需重新确认收发授权。"
+            alert.addButton(withTitle:"恢复"); alert.addButton(withTitle:"取消")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
-            for i in incoming.accounts.indices { incoming.accounts[i].enabled = false; incoming.accounts[i].syncError = nil; incoming.accounts[i].lastSync = nil }
-            try storage.restore(incoming); library = incoming; messages = []; try storage.saveMessages([]); identityFilter = nil; mailboxFilter = nil; notice = "资料已恢复，请重新检查邮箱授权"
+            try restore(incoming)
         } catch { publish(error) }
     }
     func exportCSV() {

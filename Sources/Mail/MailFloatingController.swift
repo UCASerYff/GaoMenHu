@@ -361,7 +361,7 @@ final class MailFloatingController: NSObject, ObservableObject, NSWindowDelegate
             menu.addItem(entry)
         }
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "退出搞门户 · 邮件", action: #selector(quitFromMenu), keyEquivalent: "")
+        let quit = NSMenuItem(title: "退出搞门户", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
         item.menu = menu

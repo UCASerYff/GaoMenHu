@@ -19,7 +19,7 @@ from gaomenhu import APP_ID
 from gaomenhu import centers, mail_oauth
 from gaomenhu.downloads import DownloadManager
 from gaomenhu.errors import AppError
-from gaomenhu.mail import sanitize_mail_html
+from gaomenhu.mail import MailStore, sanitize_mail_html
 from gaomenhu.server import PortalServer
 from gaomenhu.service import PortalService
 from gaomenhu.transport import code_challenge
@@ -241,18 +241,30 @@ def test_mail_center_password_gate_detail_and_uncertain_submission(service, monk
         assert "base64" not in detail["attachments"][0]
         assert api("attachment", id=message_id, attachmentID="0")["attachment"]["base64"] == "eA=="
         assert sanitize_mail_html('<meta http-equiv="refresh" content="0; url=https://example.invalid"><svg><script>no</script></svg><b>x</b>') == "<b>x</b>"
+        drafts = {}
         for title in ("Confirmed", "Unconfirmed"):
             draft = api("draft", draft={
                 "accountID": account_id, "to": "Recipient <recipient@example.invalid>", "cc": "cc@example.invalid",
                 "bcc": "bcc@example.invalid", "subject": title, "body": "Fixture",
             })["draft"]
+            drafts[title] = draft["id"]
             result = api("send", draftID=draft["id"])
             assert result["ok"] is (title == "Confirmed")
             assert api("send", draftID=draft["id"])["ok"] is False
         assert [entry[0] for entry in seen] == ["fetch", "load", "send", "send"]
         assert seen[-1][2:] == ("cc@example.invalid", "bcc@example.invalid")
-        assert [record["phase"] for record in api("state")["submissions"]] == ["completed", "uncertain"]
-        assert "isolated-app-password" not in json.dumps(api("backup"), ensure_ascii=False)
+        state = api("state")
+        assert [record["phase"] for record in state["submissions"]] == ["completed", "uncertain"]
+        assert [draft["id"] for draft in state["drafts"]] == [drafts["Unconfirmed"]]
+        assert state["submissions"][0]["hasSentCopy"]
+        backup = api("backup")["library"]
+        assert "isolated-app-password" not in json.dumps(backup, ensure_ascii=False)
+        assert backup["schemaVersion"] == 2
+        assert [draft["id"] for draft in backup["drafts"]] == [drafts["Unconfirmed"]]
+        assert backup["submissions"] == [
+            {"draftID": drafts["Confirmed"], "phase": "completed"},
+            {"draftID": drafts["Unconfirmed"], "phase": "uncertain"},
+        ]
         assert "isolated-app-password" not in service.mail_store().library_path.read_text(encoding="utf-8")
         assert b"isolated-app-password" not in service.mail_vault.path.read_bytes()
         restarted = PortalService(service.data_dir, browser_probe=lambda: [])
@@ -335,3 +347,152 @@ def test_real_loopback_oauth_pkce_nonce_signature_and_credential_storage(service
     assert centers._credential(service, account) == "fixture-access"
     assert b"fixture-refresh" not in service.mail_vault.path.read_bytes()
     assert "fixture-access" not in service.mail_store().library_path.read_text(encoding="utf-8")
+@pytest.mark.parametrize("broken_save", ["cache_path", "library_path", "submission_path"])
+def test_confirmed_send_recovers_local_save_without_network(service, monkeypatch, broken_save):
+    store = service.mail_store()
+    account = store.save_account({"email": "sender@example.invalid"})
+    draft = store.save_draft({"accountID": account["id"], "to": "recipient@example.invalid", "subject": "Synthetic",
+                              "body": "Saved once",
+                              "attachments": [{"id": "fixture", "filename": "fixture.txt", "base64": "eA=="}]})
+    calls = []
+
+    def accept_once(account, credentials, draft, outgoing):
+        calls.append(draft["id"])
+
+    monkeypatch.setattr(centers, "_credential", lambda *args: "isolated-token")
+    monkeypatch.setattr(centers, "send_mail", accept_once)
+    original = store._atomic
+
+    def fail_local_save(path, value):
+        if path == getattr(store, broken_save) and (
+                broken_save != "submission_path" or value and value[-1]["phase"] == "completed"):
+            raise PermissionError("simulated local save failure after SMTP")
+        return original(path, value)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(store, "_atomic", fail_local_save)
+        with pytest.raises(AppError, match="重试本地保存"):
+            centers.mail_route(service, "send", {"draftID": draft["id"]})
+
+    recovered = PortalService(service.data_dir, browser_probe=lambda: ["edge"])
+    state = centers.mail_route(recovered, "state", {})
+    assert state["authorized"] == []
+    assert state["submissions"][0]["canFinalize"]
+    with pytest.raises(AppError, match="避免重复发送"):
+        centers.mail_route(recovered, "send", {"draftID": draft["id"]})
+    finished = centers.mail_route(recovered, "retry-local-save", {"draftID": draft["id"]})
+    assert finished["submission"]["phase"] == "completed"
+    current = recovered.mail_store()
+    assert calls == [draft["id"]]
+    assert not current.library["drafts"]
+    assert len(current.messages) == 1 and current.messages[0]["attachments"] == draft["attachments"]
+    assert current.messages[0]["body"] == draft["body"]
+
+
+def test_mail_acceptance_record_write_failure_leaves_durable_no_resend_barrier(service, monkeypatch):
+    store = service.mail_store()
+    account = store.save_account({"email": "sender@example.invalid"})
+    draft = store.save_draft({"accountID": account["id"], "to": "reader@example.invalid", "body": "Fixture"})
+    calls = []
+    monkeypatch.setattr(centers, "_credential", lambda *args: "synthetic")
+    monkeypatch.setattr(centers, "send_mail", lambda *args: calls.append("smtp.mock"))
+    atomic = store._atomic
+
+    def fail_acceptance(path, value):
+        if path == store.submission_path and value and value[-1]["phase"] == "accepted":
+            raise PermissionError("knowledge of SMTP acceptance could not be persisted")
+        return atomic(path, value)
+
+    monkeypatch.setattr(store, "_atomic", fail_acceptance)
+    with pytest.raises(AppError, match="请到邮箱服务商核对"):
+        centers.mail_route(service, "send", {"draftID": draft["id"]})
+    reopened = PortalService(service.data_dir, browser_probe=lambda: ["edge"])
+    record = centers.mail_route(reopened, "state", {})["submissions"][0]
+    assert record["phase"] == "pending" and not record["canFinalize"]
+    for action in ("send", "retry-local-save"):
+        with pytest.raises(AppError):
+            centers.mail_route(reopened, action, {"draftID": draft["id"]})
+    assert calls == ["smtp.mock"]
+
+
+def test_mail_backup_merges_barriers_and_quarantines_unverified_drafts(service, tmp_path):
+    source = service.mail_store()
+    account = source.save_account({"id": "account", "email": "sender@example.invalid"})
+    fields = {"accountID": account["id"], "body": "Retained text", "subject": "Verify first"}
+    known = source.save_draft(fields | {"id": "known"})
+    source.save_draft(fields | {"id": "unknown", "attachments": [{"filename": "keep.txt", "base64": "eA=="}]})
+    source.update_submission(source.stage_submission(known["id"]), phase="uncertain")
+    version_two = centers.mail_route(service, "backup", {})["library"]
+    assert version_two["submissions"] == [{"draftID": "known", "phase": "uncertain"}]
+
+    def verify_fresh_backup(document, label, expected_quarantined):
+        target = PortalService(tmp_path / label, browser_probe=lambda: ["edge"])
+        assert centers.mail_route(target, "restore", {"library": document})["quarantinedDrafts"] == expected_quarantined
+        reopened = PortalService(target.data_dir, browser_probe=lambda: ["edge"])
+        store = reopened.mail_store()
+        assert not store.authorized and not store.messages
+        assert store.draft("unknown")["attachments"] == [{"filename": "keep.txt", "base64": "eA=="}]
+        for draft in store.library["drafts"]:
+            with pytest.raises(AppError):
+                store.save_draft(draft)
+            with pytest.raises(AppError, match="避免重复发送"):
+                centers.mail_route(reopened, "send", {"draftID": draft["id"]})
+        return reopened
+
+    fresh = verify_fresh_backup(version_two, "current-backup", 1)
+    legacy = {key: value for key, value in version_two.items() if key != "submissions"} | {"schemaVersion": 1}
+    verify_fresh_backup(legacy, "old-backup", 2)
+    assert centers.mail_route(fresh, "restore", {"library": version_two})["quarantinedDrafts"] == 0
+    store = fresh.mail_store()
+    store.update_submission(store.submission("known"), phase="completed")
+    centers.mail_route(fresh, "restore", {"library": version_two})
+    assert store.submission("known")["phase"] == "completed"
+
+
+def test_legacy_completed_draft_requires_matching_local_copy_before_removal(tmp_path):
+    store = MailStore(tmp_path / "old-mail")
+    for draft_id in ("duplicate", "mismatch", "recipients-edited"):
+        draft = store.save_draft({"id": draft_id, "body": "Original", "subject": "Fixture",
+                                  "attachments": [{"filename": "fixture.txt", "base64": "eA=="}]})
+        record = store.stage_submission(draft_id)
+        store.complete_submission(record["id"])
+        receipt = {**draft, "id": "__local_sent__|" + record["id"], "folder": "__local_sent__", "loaded": True}
+        if draft_id == "mismatch":
+            receipt["body"] = "Different"
+        if draft_id == "recipients-edited":
+            receipt["updatedAt"] -= 10
+        store.messages.append(receipt)
+    store._write_cache()
+    store.submission_marker.unlink()  # Simulate a build9 source with no marker.
+
+    reopened = MailStore(store.root)
+    reopened.load()
+    assert reopened.submission_marker.is_file()
+    assert [draft["id"] for draft in reopened.library["drafts"]] == ["mismatch", "recipients-edited"]
+    assert len(reopened.messages) == 3
+    backup = centers._mail_backup(reopened)
+    assert [draft["id"] for draft in backup["drafts"]] == ["mismatch", "recipients-edited"]
+    assert backup["submissions"] == [
+        {"draftID": draft_id, "phase": "completed"} for draft_id in ("duplicate", "mismatch", "recipients-edited")
+    ]
+
+
+def test_mail_failed_atomic_replace_cleans_temporary_and_missing_ledger_blocks_reopen(tmp_path, monkeypatch):
+    store = MailStore(tmp_path / "isolated-mail")
+    store.load()
+    store.stage_submission("sent")
+
+    def fail_replace(source, destination):
+        raise PermissionError("simulated failure replacing local file")
+
+    before = store.library_path.read_bytes()
+    with monkeypatch.context() as failure:
+        failure.setattr("gaomenhu.mail.os.replace", fail_replace)
+        with pytest.raises(PermissionError):
+            store.save_draft({"body": "Only test data"})
+    assert not list(store.root.glob("*.tmp-*"))
+    assert store.library_path.read_bytes() == before
+    assert not store.library["drafts"]
+    store.submission_path.unlink()
+    with pytest.raises(AppError, match="发送记录缺失"):
+        MailStore(store.root).load()

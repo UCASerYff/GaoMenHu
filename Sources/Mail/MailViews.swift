@@ -405,6 +405,7 @@ struct PortalMailRootView: View {
                     Text(draft.updatedAt.formatted(date:.abbreviated,time:.shortened)).font(.system(size:10)).foregroundStyle(.tertiary)
                     if let submission {
                         switch submission.phase {
+                        case .unverified: Label("备份草稿的发送历史待核对",systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                         case .pending: Label("提交结果待核对，不会再次发送",systemImage:"exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                         case .accepted: Label("服务商已接收，等待本地保存",systemImage:"checkmark.circle").font(.caption).foregroundStyle(.orange)
                         case .completed: Label("服务商已接收，本地记录已保存",systemImage:"checkmark.circle").font(.caption).foregroundStyle(.secondary)

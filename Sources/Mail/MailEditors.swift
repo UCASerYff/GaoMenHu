@@ -548,6 +548,10 @@ private func editorColor(_ value: String) -> Color {
         } else if let submission {
             VStack(alignment: .leading, spacing: 8) {
                 switch submission.phase {
+                case .unverified:
+                    Label("备份草稿的发送历史待核对", systemImage: "exclamationmark.triangle.fill").font(.callout.weight(.semibold))
+                    Text("此草稿保留原内容供查看。请在服务商核对已发送记录，或与收件人确认。此处不能直接发送，也不能生成已发送记录。")
+                        .font(.caption)
                 case .pending:
                     Label(store.sending ? "正在提交，请等待发送结果" : "提交结果尚未确定", systemImage: "exclamationmark.triangle.fill").font(.callout.weight(.semibold))
                     Text("服务商可能已接收此邮件，同一份草稿不会再次提交。请在服务商核对已发送记录或与收件人确认；原草稿与提交记录会保留，不会自动重发。")
